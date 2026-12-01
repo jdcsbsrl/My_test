@@ -335,13 +335,19 @@ pytest modules/auto_test/tests/test_export_requirement_1003531.py -m slow --env 
 
 如后台任务需要更长时间，可通过 `EXPORT_TASK_TIMEOUT_MS` 调整等待上限。UAT 仅保留配置能力，不配置 CI 执行入口。
 
+销售订单从列表结果创建导出任务时，当前应用对超过 20 万条的请求返回“导出任务最多支持20万条数据，本次导出数据超过20万条，请缩小查询范围后重试”。这是超出当前业务上限后的预期拒绝，不作为导出成功路径的回归失败；成功路径用例使用小于 5000 条的店铺和状态筛选结果。当前弹窗静态提示显示 10W，而超限服务端提示显示 20 万，提示口径不一致应由 ERP 页面维护方确认。
+
+## 销售订单分页回归（需求 1004106）
+
+`modules/auto_test/tests/test_pagination_requirement_1004106.py` 在当前销售订单列表上验证每页 20、100、300、500、1000、2000 条，并检查总数、换页和返回第一页。用例必须使用至少 2000 条的列表，不能把数据筛小到不足 2000 条后声称验证了 2000 行分页。大页面响应体可能无法由 Playwright 的 `response.json()` 解码；响应 HTTP 200、分页选择值、列表总数和实际渲染订单均正常时，不应把测试驱动解析大响应体失败判为分页失败。页大小切换最长等待 90 秒。
+
 ## 库存同步未发货订单口径（需求 1004021）
 
 `modules/auto_test/core/inventory_sync_calculator.py` 提供不依赖 ERP 响应的订单筛选、SKU 件数/组合套数汇总、组合瓶颈折算、公式计算和负数归零断言。单元测试位于 `tests/unit/test_inventory_sync_calculator_1004021.py` 和 `tests/unit/test_inventory_sync_order_api_1004021.py`，随常规 `unit-tests` CI 执行。
 
 `modules/auto_test/tests/test_inventory_sync_requirement_1004021.py` 使用组长账号，只读取规则 `1113新增规则`，检查两个选项、问号注释和互斥行为。切换选项只发生在未保存的编辑弹窗内，测试结束点击取消。该用例接入组长库存 CI shard 10。
 
-`modules/auto_test/tests/test_inventory_sync_order_matrix_1004021.py` 只读查询订单和订单明细，检查状态码 0（待处理）、2（配货中）、5（待付款）、8（WMS发货中）、10（WMS取消发货）、Hold、`deficitFlag` 以及两个 SKU 的口径差值。组合 SKU 父行没有 `deficitFlag` 时，适配器从组合子明细继承，并要求子明细标志一致。所有订单必须属于规则店铺 `yxl_kehu_zuzhang-test_yxl_new`；每个状态、每种待付款标志和 Hold 样本都要同时覆盖 `DWOYX-LF006` 与 `Merge001`。手动运行前设置 `INVENTORY_SYNC_ORDER_NUMBERS`，值为逗号分隔的 TEST 订单号，不要添加凭证。样本不完整时测试失败并报告缺少的状态或标志，不把缺样本判为通过。
+`modules/auto_test/tests/test_inventory_sync_order_matrix_1004021.py` 原设计为只读查询订单和订单明细，检查状态码 0（待处理）、2（配货中）、5（待付款）、8（WMS发货中）、10（WMS取消发货）、Hold、`deficitFlag` 以及两个 SKU 的口径差值。组合 SKU 父行没有 `deficitFlag` 时，适配器从组合子明细继承，并要求子明细标志一致。当前 TEST 规则 `1113新增规则` 选择店铺 `yxl_kehu_zuzhang-test_yxl` 和 `yxl_kehu_zuzhang-test_yxl_new`；所有样本订单必须属于这两个店铺之一。每个状态、每种待付款标志和 Hold 样本都要同时覆盖 `DWOYX-LF006` 与 `Merge001`。手动运行前设置 `INVENTORY_SYNC_ORDER_NUMBERS`，值为逗号分隔的 TEST 订单号，不要添加凭证。CI run 459834 的预置订单集缺少状态 2 且覆盖目标 SKU 的非 Hold 订单；按用户要求，该矩阵用例当前标记为跳过。该用例仍为 P0，依项目规则跳过会使验证状态不完整并以退出码 2 阻断，不能记作通过。恢复执行前需补齐状态 2 的目标订单样本并移除跳过标记。样本不完整或包含规则范围外店铺时，未跳过状态下仍须失败并明确标记 TEST 数据配置问题，不把缺样本判为通过。
 
 本地 PowerShell 自测示例：
 

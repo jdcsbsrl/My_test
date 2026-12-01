@@ -282,7 +282,7 @@ class InventorySKUFacade:
             "file_size_kb": round(file_size / 1024, 2),
         }
 
-        if file_path.endswith((".xlsx", ".xls")):
+        if file_path.lower().endswith(".xlsx"):
             try:
                 import openpyxl
 
@@ -295,6 +295,7 @@ class InventorySKUFacade:
                 ]
                 wb.close()
             except Exception as e:
+                result["valid"] = False
                 result["excel_parse_error"] = str(e)
 
         return result

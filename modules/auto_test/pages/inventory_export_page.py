@@ -2,6 +2,7 @@ import os
 import re
 import time
 import uuid
+from weakref import WeakKeyDictionary
 from pathlib import Path
 from urllib.parse import unquote, urljoin
 
@@ -12,6 +13,8 @@ from modules.auto_test.core.logger import get_logger
 from modules.auto_test.pages.base_page import BasePage
 
 logger = get_logger()
+
+_EXPORT_ITEM_IDS_BY_CONTEXT: WeakKeyDictionary = WeakKeyDictionary()
 
 
 class InventoryExportPage(BasePage):
@@ -29,6 +32,15 @@ class InventoryExportPage(BasePage):
     def __init__(self, page: Page) -> None:
         super().__init__(page)
         self.last_wait_diagnostics: dict[str, str] = {}
+
+    @staticmethod
+    def remember_page_export_item_ids(context, payload: object) -> None:
+        """Keep the IDs returned while the current-search export page loads."""
+        _EXPORT_ITEM_IDS_BY_CONTEXT[context] = payload
+
+    @staticmethod
+    def _remembered_page_export_item_ids(context) -> object | None:
+        return _EXPORT_ITEM_IDS_BY_CONTEXT.get(context)
 
     @allure.step("等待导出页面加载")
     def wait_for_export_page(self, timeout: int = 30000) -> bool:
@@ -825,9 +837,15 @@ class InventoryExportPage(BasePage):
                     .filter(Boolean)
                 """)
             if not item_ids:
+                item_ids = self._extract_export_item_ids(self._remembered_page_export_item_ids(self.page.context))
+            if not item_ids:
+                remembered = self._remembered_page_export_item_ids(self.page.context)
                 return {
                     "success": False,
-                    "error": "导出页未读取到 SKU 列表",
+                    "error": (
+                        "[AUTOMATION OBSERVATION] 无法从导出页 DOM 或 pageExportItemIdsByCacheKey 响应提取 SKU ID；"
+                        f"response_shape={self._export_item_id_response_shape(remembered)}"
+                    ),
                     "filename": None,
                     "file_path": None,
                     "file_size": 0,
@@ -993,6 +1011,35 @@ class InventoryExportPage(BasePage):
                 "file_size": 0,
                 "url": None,
             }
+
+    @classmethod
+    def _extract_export_item_ids(cls, payload: object) -> list[str]:
+        """Read item IDs from the API envelope independently of export-page DOM markup."""
+        if isinstance(payload, list):
+            if all(isinstance(item, (str, int)) for item in payload):
+                return [str(item) for item in payload if str(item)]
+            for item in payload:
+                found = cls._extract_export_item_ids(item)
+                if found:
+                    return found
+        elif isinstance(payload, dict):
+            for key in ("itemIds", "itemIdList", "ids", "list", "rows", "data", "result"):
+                if key in payload:
+                    found = cls._extract_export_item_ids(payload[key])
+                    if found:
+                        return found
+            if "itemId" in payload and payload["itemId"] is not None:
+                return [str(payload["itemId"])]
+        return []
+
+    @classmethod
+    def _export_item_id_response_shape(cls, payload: object) -> str:
+        if isinstance(payload, dict):
+            return f"dict(keys={sorted(map(str, payload.keys()))})"
+        if isinstance(payload, list):
+            first_type = type(payload[0]).__name__ if payload else "empty"
+            return f"list(length={len(payload)}, first_type={first_type})"
+        return type(payload).__name__ if payload is not None else "not-captured"
 
     @staticmethod
     def _extract_inventory_column_data(payload: object) -> dict | None:

@@ -81,7 +81,10 @@ class ExportTaskPage:
             remaining_ms = int((deadline - time.monotonic()) * 1000)
             if remaining_ms > 0:
                 self.page.wait_for_timeout(min(poll_interval_ms, remaining_ms))
-        raise TimeoutError(f"Export task did not finish: {task_name}; last task-list query={last_query}")
+        raise TimeoutError(
+            "[AUTOMATION OBSERVATION] exportTask/list did not return a matching task within the poll window: "
+            f"task_name={task_name}; last_task_list_query={last_query}"
+        )
 
     def download(self, task_name: str, destination: Path) -> Path:
         self.wait_for_success(task_name)

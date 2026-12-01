@@ -92,7 +92,7 @@ def test_product_count_equal_all_values(logged_in_page: Page, config_manager) ->
             }
             metrics = _assert_response_data(order_response, item_response)
             mismatches = {order: metric for order, metric in metrics.items() if metric.total_quantity != value}
-            assert not mismatches, f"返回数量不等的订单: {list(mismatches.items())[:10]}"
+            assert not mismatches, "产品个数等于条件返回了总件数不等的订单: " f"{list(mismatches.items())[:10]}"
         except AssertionError as exc:
             failures.append(f"产品个数等于{value}: {exc}")
     assert not failures, "\n".join(failures)
@@ -115,7 +115,7 @@ def test_product_count_greater_all_values(logged_in_page: Page, config_manager) 
             }
             metrics = _assert_response_data(order_response, item_response)
             mismatches = {order: metric for order, metric in metrics.items() if metric.total_quantity <= value}
-            assert not mismatches, f"返回未越过边界的订单: {list(mismatches.items())[:10]}"
+            assert not mismatches, f"产品个数大于条件返回了总件数未越界的订单: {list(mismatches.items())[:10]}"
         except AssertionError as exc:
             failures.append(f"产品个数大于{value}: {exc}")
     assert not failures, "\n".join(failures)

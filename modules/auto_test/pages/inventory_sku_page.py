@@ -109,8 +109,14 @@ class InventorySKUPage(BasePage):
         try:
             self._click_or_explain_blocking_dialog(search_btn.first, action="库存SKU搜索")
             self.wait_for_search_results()
-        except Exception:
+        except Exception as exc:
             logger.error("库存SKU搜索网络状态: {}", list(inventory_requests.values())[-10:])
+            pending = [entry for entry in inventory_requests.values() if entry.get("status") == "pending"]
+            if pending:
+                raise TimeoutError(
+                    "[AUTOMATION OBSERVATION] 库存搜索等待期间 inventory/listNew 请求仍 pending；"
+                    f"pending_requests={pending}"
+                ) from exc
             raise
         finally:
             self.page.remove_listener("request", on_request)
@@ -152,16 +158,52 @@ class InventorySKUPage(BasePage):
     @allure.step("选择导出勾选的库存SKU")
     def select_export_current_search(self) -> None:
         """Select current-search inventory SKU export and wait for export page."""
-        self.click_export()
-        menu = self.page.locator(".el-dropdown-menu__item:visible").first
-        menu.wait_for(state="visible", timeout=10000)
+        from modules.auto_test.pages.inventory_export_page import InventoryExportPage
 
-        clicked = self.page.evaluate("""() => {
+        captured_payloads: list[object] = []
+        captured_responses: list[dict[str, object]] = []
+
+        def capture_export_item_ids(response) -> None:
+            if "pageExportItemIdsByCacheKey" not in response.url:
+                return
+            details: dict[str, object] = {
+                "status": response.status,
+                "content_type": response.headers.get("content-type", ""),
+            }
+            try:
+                payload = response.json()
+            except Exception:
+                try:
+                    payload = response.text()
+                except Exception:
+                    payload = None
+            if payload is not None:
+                captured_payloads.append(payload)
+                details["payload_type"] = type(payload).__name__
+                if isinstance(payload, dict):
+                    details["payload_keys"] = sorted(map(str, payload.keys()))
+                elif isinstance(payload, list):
+                    details["payload_length"] = len(payload)
+            captured_responses.append(details)
+
+        context = self.page.context
+        context.on("response", capture_export_item_ids)
+        try:
+            self.click_export()
+            menu = self.page.locator(".el-dropdown-menu__item:visible").first
+            menu.wait_for(state="visible", timeout=10000)
+
+            clicked = self.page.evaluate("""() => {
                 const items = Array.from(document.querySelectorAll('.el-dropdown-menu__item'))
                     .filter(item => {
                         const rect = item.getBoundingClientRect();
                         const style = window.getComputedStyle(item);
-                        return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+                        return (
+                            rect.width > 0
+                            && rect.height > 0
+                            && style.visibility !== 'hidden'
+                            && style.display !== 'none'
+                        );
                     });
                 for (const item of items) {
                     const text = item.textContent || "";
@@ -173,21 +215,33 @@ class InventorySKUPage(BasePage):
                 return { clicked: false, visibleTexts: items.map(item => item.textContent || "") };
             }""")
 
-        if not clicked.get("clicked"):
-            raise ValueError(f"未找到可见的导出当前搜索库存SKU菜单项: {clicked}")
+            if not clicked.get("clicked"):
+                raise ValueError(f"未找到可见的导出当前搜索库存SKU菜单项: {clicked}")
 
-        logger.info("閫夋嫨瀵煎嚭褰撳墠鎼滅储鐨勫簱瀛楽KU: {}", clicked)
-        try:
-            self._wait_for_inventory_export_navigation()
-        except TimeoutError:
-            # The UAT Vue menu occasionally consumes the first synthetic click
-            # while closing the dropdown. Reopen it and use a native locator
-            # click once before treating navigation as a real failure.
-            self.click_export()
-            retry_item = self.page.locator('.el-dropdown-menu__item:visible:has-text("导出当前搜索的库存SKU")').first
-            retry_item.wait_for(state="visible", timeout=10000)
-            retry_item.click(force=True)
-            self._wait_for_inventory_export_navigation(timeout=30000)
+            logger.info("閫夋嫨瀵煎嚭褰撳墠鎼滅储鐨勫簱瀛楽KU: {}", clicked)
+            try:
+                self._wait_for_inventory_export_navigation()
+            except TimeoutError:
+                # The UAT Vue menu occasionally consumes the first synthetic click
+                # while closing the dropdown. Reopen it and use a native locator
+                # click once before treating navigation as a real failure.
+                self.click_export()
+                retry_item = self.page.locator(
+                    '.el-dropdown-menu__item:visible:has-text("导出当前搜索的库存SKU")'
+                ).first
+                retry_item.wait_for(state="visible", timeout=10000)
+                retry_item.click(force=True)
+                self._wait_for_inventory_export_navigation(timeout=30000)
+        finally:
+            context.remove_listener("response", capture_export_item_ids)
+
+        if captured_payloads:
+            InventoryExportPage.remember_page_export_item_ids(context, captured_payloads[-1])
+        logger.info(
+            "当前库存导出 SKU ID 响应观测: count={}, details={}",
+            len(captured_responses),
+            captured_responses[-3:],
+        )
 
     def _wait_for_inventory_export_navigation(self, timeout: int = 30000) -> None:
         start_time = time.time()

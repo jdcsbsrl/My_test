@@ -3,8 +3,26 @@
 from __future__ import annotations
 
 import re
+import time
+from dataclasses import dataclass
+from typing import Any
 
-from playwright.sync_api import Locator, Page, expect
+from playwright.sync_api import APIResponse, Error as PlaywrightError, Locator, Page, expect
+
+
+@dataclass(frozen=True)
+class ReplayedOrderSearchResponse:
+    """Read-only API replay and original filter payload for stable assertions."""
+
+    response: APIResponse
+    request_payload: dict[str, Any]
+
+    @property
+    def status(self) -> int:
+        return self.response.status
+
+    def json(self) -> Any:
+        return self.response.json()
 
 
 class SalesOrderFixedCategoryPage:
@@ -110,7 +128,38 @@ class SalesOrderFixedCategoryPage:
             timeout=60000,
         ) as order_event:
             self.search_button().click()
-        order_response = order_event.value
+        browser_response = order_event.value
+        assert browser_response.status == 200, f"订单搜索HTTP状态异常: {browser_response.status}"
+        request_payload = browser_response.request.post_data_json
+        assert isinstance(request_payload, dict), "订单搜索请求缺少JSON查询条件"
+        request_headers = {
+            key: value
+            for key, value in browser_response.request.headers.items()
+            if key.lower() not in {"content-length", "host"}
+        }
+        # A large browser response can be evicted from Playwright's inspector
+        # cache before the assertion reads it. Replay this read-only query via
+        # the authenticated browser request context instead of reading that body.
+        order_api_response = None
+        for attempt in range(3):
+            try:
+                order_api_response = self.page.context.request.post(
+                    browser_response.url,
+                    data=request_payload,
+                    headers=request_headers,
+                    timeout=60000,
+                )
+                break
+            except PlaywrightError as exc:
+                error_text = str(exc)
+                if "ECONNRESET" not in error_text or attempt == 2:
+                    error_code = "ECONNRESET" if "ECONNRESET" in error_text else type(exc).__name__
+                    raise RuntimeError(f"订单搜索只读重放失败（{error_code}），重试次数={attempt}") from None
+                # The query is read-only, so retry transient resets while the
+                # response body is being transferred to Playwright.
+                time.sleep(0.5 * (attempt + 1))
+        assert order_api_response is not None, "订单搜索只读重放没有返回响应"
+        order_response = ReplayedOrderSearchResponse(order_api_response, request_payload)
         assert order_response.status == 200, f"订单搜索HTTP状态异常: {order_response.status}"
         order_payload = order_response.json()
         assert order_payload.get("code") == 200, f"订单搜索业务响应异常: {order_payload}"
@@ -118,12 +167,7 @@ class SalesOrderFixedCategoryPage:
         assert isinstance(order_data, dict), f"订单搜索缺少data对象: {order_payload}"
         rows = order_data.get("tableDataInfo", {}).get("rows", [])
         order_numbers = [str(row["orderNo"]) for row in rows]
-        api_root = order_response.url.split("/oms-admin/", maxsplit=1)[0]
-        request_headers = {
-            key: value
-            for key, value in order_response.request.headers.items()
-            if key.lower() not in {"content-length", "host"}
-        }
+        api_root = browser_response.url.split("/oms-admin/", maxsplit=1)[0]
         item_response = self.page.context.request.post(
             f"{api_root}/oms-admin/sales/orderItem/queryAllList",
             data={"orderNoList": order_numbers},
@@ -135,7 +179,7 @@ class SalesOrderFixedCategoryPage:
 
     @staticmethod
     def fixed_condition(response) -> dict[str, str]:
-        body = response.request.post_data_json
+        body = response.request_payload
         conditions = body.get("fixedClassId", []) if isinstance(body, dict) else []
         assert len(conditions) == 1, f"预期仅提交一个固定分类，实际: {conditions}"
         return conditions[0]

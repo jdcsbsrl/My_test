@@ -691,3 +691,13 @@ def test_inventory_sku_verify_export_file_reads_excel_metadata(tmp_path):
     assert result["row_count"] == 2
     assert result["col_count"] == 2
     assert result["headers"][:2] == ["sku", "warehouse"]
+
+
+def test_inventory_sku_verify_export_file_rejects_corrupt_xlsx(tmp_path):
+    file_path = tmp_path / "corrupt.xlsx"
+    file_path.write_bytes(b"not-a-valid-xlsx" * 256)
+
+    result = InventorySKUFacade.verify_export_file(str(file_path))
+
+    assert result["valid"] is False
+    assert "excel_parse_error" in result

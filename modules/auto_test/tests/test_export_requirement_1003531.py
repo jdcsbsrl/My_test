@@ -23,6 +23,8 @@ from modules.auto_test.pages.sales_order_export_page import SalesOrderExportPage
 from modules.auto_test.pages.sales_order_page import SalesOrderPage
 from modules.trae_test.utils.runtime_paths import runtime_dir
 
+MAX_BOUNDED_SALES_EXPORT_ROWS = 5000
+
 
 def _app_root(config_manager) -> str:
     assert config_manager.env in {"test", "uat"}, config_manager.env
@@ -94,6 +96,47 @@ def _large_inventory(page: Page, config_manager) -> tuple[InventorySKUPage, Inve
     export = InventoryExportPage(sku.page)
     export.page.get_by_text(f"共 {total} 条").first.wait_for(timeout=90000)
     return sku, export, total
+
+
+def _sales_total(sales: SalesOrderPage) -> int:
+    totals = sales.page.locator(".el-pagination__total:visible").all_text_contents()
+    for text in totals:
+        match = re.search(r"共\s*([\d,]+)\s*条", text)
+        if match:
+            return int(match.group(1).replace(",", ""))
+    raise AssertionError(f"销售订单分页未显示可解析的总数: {totals}")
+
+
+def _search_bounded_sales_store(sales: SalesOrderPage, status: str, max_rows: int) -> tuple[str, int]:
+    """Use a known store so export regressions never submit an unbounded global query."""
+    observed: dict[str, int | str] = {}
+    for store_name, store_id in sales.SALES_EXPORT_STORE_CASES:
+        try:
+            sales.search_by_store(store_name, store_id)
+        except AssertionError as exc:
+            if "店铺筛选后没有订单" in str(exc):
+                observed[store_name] = 0
+                continue
+            raise
+
+        sales.click_tab(status)
+        search_button = sales.page.get_by_role("button", name="搜索", exact=True)
+        with sales.page.expect_response(
+            lambda response: "batchListNew" in response.url,
+            timeout=60000,
+        ):
+            search_button.click()
+        sales.wait_for_loading_complete(timeout=60000)
+        total = _sales_total(sales)
+        observed[store_name] = total
+        if 0 < total < max_rows:
+            print(f"Bounded sales export sample: store={store_name}, status={status}, rows={total}")
+            return store_name, total
+
+    raise AssertionError(
+        f"[TEST DATA ISSUE] 没有已知店铺提供可安全导出的 {status} 样本，"
+        f"要求 0 < rows < {max_rows}，observed={observed}"
+    )
 
 
 @pytest.mark.regression
@@ -182,10 +225,7 @@ def test_sales_current_search_realtime_and_fixed_footer(logged_in_page: Page, co
     sales = SalesOrderPage(logged_in_page)
     sales.navigate_to("sales/order/saleOrder")
     _assert_target_environment(logged_in_page, config_manager)
-    logged_in_page.get_by_text("WMS取消发货", exact=False).first.click()
-    logged_in_page.locator('button:visible:has-text("搜索")').first.click()
-    total = int(re.findall(r"共\s*(\d+)\s*条", logged_in_page.locator("body").inner_text())[-1])
-    assert 0 < total < 5000
+    _, total = _search_bounded_sales_store(sales, "WMS取消发货", MAX_BOUNDED_SALES_EXPORT_ROWS)
     sales.select_export_current_search()
     target = [p for p in logged_in_page.context.pages if "exportPage" in p.url][-1]
     target.get_by_text(f"共 {total} 条").first.wait_for(timeout=90000)
@@ -204,10 +244,7 @@ def test_sales_current_search_async_equals_realtime(logged_in_page: Page, config
     sales = SalesOrderPage(logged_in_page)
     sales.navigate_to("sales/order/saleOrder")
     app_root = _assert_target_environment(logged_in_page, config_manager)
-    logged_in_page.get_by_text("WMS取消发货", exact=False).first.click()
-    logged_in_page.locator('button:visible:has-text("搜索")').first.click()
-    total = int(re.findall(r"共\s*(\d+)\s*条", logged_in_page.locator("body").inner_text())[-1])
-    assert 0 < total < 5000
+    _, total = _search_bounded_sales_store(sales, "WMS取消发货", MAX_BOUNDED_SALES_EXPORT_ROWS)
     sales.select_export_current_search()
     target = [p for p in logged_in_page.context.pages if "exportPage" in p.url][-1]
     target.get_by_text(f"共 {total} 条").first.wait_for(timeout=90000)
@@ -223,9 +260,7 @@ def test_sales_current_search_async_equals_realtime(logged_in_page: Page, config
     assert event.value.status == 200 and event.value.json().get("code") in (0, 200)
     task_browser_page = logged_in_page.context.new_page()
     task_browser_page.goto(f"{app_root}/system/tool/exportTask")
-    output = ExportTaskPage(task_browser_page).download(
-        name[-14:], Path(runtime_dir("downloads")) / f"{name}_task.xlsx"
-    )
+    output = ExportTaskPage(task_browser_page).download(name, Path(runtime_dir("downloads")) / f"{name}_task.xlsx")
     assert _column(output) == values
 
 
@@ -237,8 +272,7 @@ def test_sales_list_task_submits_filters_without_ids(logged_in_page: Page, confi
     sales = SalesOrderPage(logged_in_page)
     sales.navigate_to("sales/order/saleOrder")
     _assert_target_environment(logged_in_page, config_manager)
-    logged_in_page.get_by_text("待付款", exact=False).first.click()
-    logged_in_page.locator('button:visible:has-text("搜索")').first.click()
+    _search_bounded_sales_store(sales, "待付款", MAX_BOUNDED_SALES_EXPORT_ROWS)
     calls = []
     payloads = []
 

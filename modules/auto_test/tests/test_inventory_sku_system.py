@@ -381,6 +381,7 @@ class TestInventorySKUExportFields:
 
         with allure.step("验证导出文件包含所有字段"):
             validation = InventorySKUFacade.verify_export_file(result["file_path"])
+            assert validation.get("valid"), f"全选字段导出文件无法解析: {validation}"
             assert validation.get("col_count", 0) > 0, "按页面实际字段导出后文件应至少包含一列"
 
     @allure.feature("库存SKU管理")
@@ -399,6 +400,7 @@ class TestInventorySKUExportFields:
         with allure.step("验证导出文件字段数量"):
             validation = InventorySKUFacade.verify_export_file(result["file_path"])
             col_count = validation.get("col_count", 0)
+            assert validation.get("valid") and col_count > 0, f"指定字段导出文件无效或无表头: {validation}"
             assert col_count <= len(DEFAULT_FIELDS) + 2, f"列数{col_count}应不超过指定字段数"
 
     @allure.feature("库存SKU管理")
