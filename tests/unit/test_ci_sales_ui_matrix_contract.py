@@ -1,6 +1,8 @@
-"""Contracts for requirement 1003845 in the administrator sales UI matrix."""
+"""Contracts for shared-account UI matrix scheduling and requirement 1003845."""
 
 from pathlib import Path
+
+import yaml
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = PROJECT_ROOT / ".github" / "workflows" / "ci-cd.yml"
@@ -23,3 +25,10 @@ def test_requirement_1003845_is_not_in_group_leader_inventory_matrix() -> None:
     inventory_job = workflow.split("  inventory-tests:", maxsplit=1)[1].split("\n  report:", maxsplit=1)[0]
 
     assert REQUIREMENT_TEST not in inventory_job
+
+
+def test_jobs_sharing_login_accounts_run_serially() -> None:
+    workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+
+    assert workflow["jobs"]["sales-ui-tests"]["strategy"]["max-parallel"] == "1"
+    assert workflow["jobs"]["inventory-tests"]["strategy"]["max-parallel"] == "1"

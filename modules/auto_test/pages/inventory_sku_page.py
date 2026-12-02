@@ -222,16 +222,24 @@ class InventorySKUPage(BasePage):
             try:
                 self._wait_for_inventory_export_navigation()
             except TimeoutError:
-                # The UAT Vue menu occasionally consumes the first synthetic click
-                # while closing the dropdown. Reopen it and use a native locator
-                # click once before treating navigation as a real failure.
-                self.click_export()
                 retry_item = self.page.locator(
                     '.el-dropdown-menu__item:visible:has-text("导出当前搜索的库存SKU")'
                 ).first
+                # A delayed navigation can leave the dropdown open. Clicking its
+                # trigger unconditionally toggles it closed and makes the retry
+                # wait for an item that can no longer appear.
+                if retry_item.count() == 0 or not retry_item.is_visible():
+                    self.click_export()
                 retry_item.wait_for(state="visible", timeout=10000)
                 retry_item.click(force=True)
                 self._wait_for_inventory_export_navigation(timeout=30000)
+
+            # The export page requests its SKU IDs after the URL changes. Keep
+            # the response listener active briefly after navigation so a fast
+            # route transition does not discard the payload before it arrives.
+            response_deadline = time.monotonic() + 10
+            while not captured_responses and time.monotonic() < response_deadline:
+                self.page.wait_for_timeout(100)
         finally:
             context.remove_listener("response", capture_export_item_ids)
 

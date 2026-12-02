@@ -263,9 +263,9 @@ jobs:
           - shard: 16
             test_files: "modules/auto_test/tests/test_weekly_business_report_1003838.py -m 'not slow'"
       fail-fast: false
-      # Each runner has an isolated browser; allow two administrator shards
-      # while keeping the account lane bounded.
-      max-parallel: 2
+      # All shards share the administrator account; serialize them to avoid
+      # concurrent logins invalidating another shard's session.
+      max-parallel: 1
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -795,9 +795,9 @@ jobs:
           - shard: 10
             test_files: "modules/auto_test/tests/test_inventory_sync_requirement_1004021.py"
       fail-fast: false
-      # Group-leader shards share the account and backend data scope.
-      # Allow two isolated runners at a time while keeping the lane bounded.
-      max-parallel: 2
+      # All shards share the group-leader account and backend data scope;
+      # serialize them so one shard cannot invalidate another's session.
+      max-parallel: 1
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
