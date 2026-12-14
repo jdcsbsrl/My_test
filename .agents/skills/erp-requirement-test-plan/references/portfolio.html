@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>我的测试工作台 · ERP</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5f5;color:#163338;font:14px/1.65 "Microsoft YaHei",sans-serif}
+main,header>div{width:min(1300px,94%);margin:auto}header{background:#103e45;color:white;padding:24px 0 26px}h1,h2,h3,p{margin:0 0 8px}h1{font-size:25px}h2{font-size:18px}h3{font-size:15px;margin-top:20px}
+header p{color:#c4dfdf;margin:0}small,.muted{color:#526c70;font-size:12px}button,input,select,textarea{font:inherit;padding:8px 12px;border-radius:8px;background:white;color:inherit;border:1px solid #cedbdc;max-width:100%}button,a{cursor:pointer}button:hover,a:hover{outline:2px solid #7bb9af}button.on,.primary{background:#13665e;color:white;border-color:#13665e}
+.flex{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.spread{justify-content:space-between}header button{background:#25555b;border-color:#649092}
+#stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:16px 0}#stats button{text-align:left;padding:12px 18px}#stats b{display:block;font-size:24px}
+#layout{display:grid;grid-template-columns:minmax(270px,1fr) minmax(0,2.1fr);gap:16px;margin:14px 0 60px}
+article,aside,dialog{border:1px solid #dfe7e7;border-radius:14px;background:white;padding:18px;min-width:0}
+aside{align-self:start;padding:10px}#list{max-height:69vh;overflow:auto}#list button{display:block;width:100%;text-align:left;margin:4px 0;border-color:transparent}#list button.selected{background:#e3f5ee;border-color:#96c8b8}
+a,.tag{display:inline-block;text-decoration:none;background:#e6f4f2;color:#135e56;padding:4px 9px;border-radius:6px;font-size:13px}#detail{overflow-wrap:anywhere}
+.row{border-top:1px solid #e3eaea;padding:11px 0}.row p{white-space:pre-wrap;margin:2px 0}
+.warn{background:#fff4dd;color:#83520b;border-radius:8px;padding:10px 14px;margin:12px 0}summary{cursor:pointer;font-weight:bold}details{margin-top:14px}
+dialog{width:min(600px,94%);color:inherit}dialog::backdrop{background:#082e36aa}label{display:block;margin:8px 0}label>*{display:block;width:100%}textarea{resize:vertical}#msg{color:#83520b}
+@media(max-width:760px){#layout{grid-template-columns:1fr}#list{max-height:230px}#stats{grid-template-columns:1fr 1fr}article{padding:14px}}
+</style>
+<header><div class="flex spread"><div><h1>我的测试工作台</h1><p>ERP　/　需求、回归与个人记录</p></div>
+<div class="flex"><button id="load">导入记录</button><input type="file" id="file" hidden accept=".json"><button id="backup">导出备份</button><button id="new">＋ 追加记录</button></div></div></header>
+<main><div id="stats"></div>
+<div class="flex spread"><nav class="flex" id="tabs"></nav><span class="muted">本地快照 · 不同步 TAPD · 请定期导出</span></div>
+<div role="status" id="msg"></div>
+<div id="layout"><aside><input type="search" id="search" style="width:100%" placeholder="搜索需求、缺陷、数据、操作"><div id="list"></div></aside>
+<article id="detail"></article></div></main>
+<dialog id="edit"><form id="form"><h2 id="heading"></h2><small>只记录脱敏信息。同类型同编号追加新状态，旧记录保留。</small>
+<label>类型<select id="kind"></select></label><div id="fields"></div>
+<div class="flex"><button class="primary">保存记录</button><button type="button" id="cancel">取消</button></div></form></dialog>
+<script>
+'use strict';
+const rows=__PORTFOLIO__;
+const $=id=>document.getElementById(id);
+const esc=x=>String(x??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const schema={
+  '需求评审':['问题编号','分类|影响判定|设计风险|自行验证','状态|待确认|已确认|已排除','业务场景、问题、影响及确认依据'],
+  '缺陷':['缺陷编号','场景编号','环境|test|uat','状态|待提交|开发处理中|待部署|待回归|回归失败|test通过|UAT通过|已关闭','复现步骤、实际和预期、脱敏样本、证据或回归说明'],
+  '测试数据':['数据编号','环境|test|uat','类型|重复查询|一次性|动态数据|可恢复配置','状态|待核实|可用|已消耗|失效','角色、查询入口、筛选条件、有效性和使用限制'],
+  '操作路径':['操作编号','环境|test|uat','状态|待核实|已核实|已失效','角色、前置状态、菜单、步骤、核对位置和上下游影响'],
+  '场景关联':['场景编号','规则编号','用例编号','复用|手工|临时探索|需求专项|长期回归','影响范围、脚本或原因'],
+  '知识建议':['建议编号','状态|待确认|待审核|已采纳|已排除','新增或变化的规则、证据和影响，需另行授权写库'],
+  '工时':['工作类别','预计人时','实际人时','范围及差异原因（按本次累计值更新）'],
+  '进度':['阶段|需求分析|开发中|开发完成|test已部署|test测试中|test通过|UAT已部署|UAT复测中|UAT通过|已发布','来源、版本、风险及下一步']
+};
+const key='erp-personal-log-v1', pages=['需求总览','待办与缺陷','测试数据','操作路径','知识建议','工时与周报'];
+let book={events:[],results:{}}, selected=rows[0]?.id, tab=pages[0], filter='';
+function save(next){
+  try{localStorage.setItem(key,JSON.stringify(next));$('msg').textContent='已保存到本浏览器。跨文件使用请导出备份。'}
+  catch{$('msg').textContent='本地保存受限，请立即导出备份。'}
+  book=next;render();
+}
+function validate(b){
+  if(!b || !Array.isArray(b.events)||!b.results||typeof b.results!=='object'||Array.isArray(b.results))throw Error('备份无效');
+  for(const e of b.events){
+    if(!/^\d+$/.test(e.id)||!Object.hasOwn(schema,e.kind)||typeof e.time!=='string'||!Array.isArray(e.values)||
+      e.values.length!==schema[e.kind].length||!e.values.every(v=>typeof v==='string'))throw Error('记录格式不正确');
+  }
+  for(const [id,d] of Object.entries(b.results)){
+    if(d.version!==2||d.来源!=='个人手工记录'||id!==d.requirementId||!/^\d+$/.test(id))throw Error('请选择双环境导出记录');
+    for(const name of ['test','uat']){
+      if(!d.records?.[name]||Array.isArray(d.records[name])||typeof d.records[name]!=='object')throw Error('缺少环境记录');
+      for(const [sid,v] of Object.entries(d.records[name])){
+        if(!/^S\d+$/.test(sid)||typeof v.signature!=='string'||typeof v.defect!=='string'||typeof v.verdict!=='string')throw Error('场景格式不正确');
+      }
+    }
+  }
+  return b;
+}
+try{const data=localStorage.getItem(key);if(data)book=validate(JSON.parse(data))}catch{$('msg').textContent='历史备份不可读，请核对后重新导入。'}
+function identity(e){return JSON.stringify([e.id,e.kind,e.kind==='进度'?'':e.values[0],['测试数据','操作路径'].includes(e.kind)?e.values[1]:''])}
+function current(){return [...new Map(book.events.map(e=>[identity(e),e])).values()].reverse()}
+function alerts(){
+  const result=[];
+  for(const r of rows){
+    const d=book.results[r.id]; if(!d)continue;
+    for(const s of r.scenes)for(const env of ['test','uat']){
+      const v=d.records[env][s.id]; if(!v)continue;
+      if(v.signature!==s.signature||['失败','待确认','阻塞'].includes(v.verdict)){
+        result.push({id:r.id,text:[r.id,env,s.id,s.title,sceneStatus(r,s,env),v.defect].filter(Boolean).join(' · ')});
+      }
+    }
+  }
+  return result;
+}
+function alertRows(data){
+ return data.map(a=>'<div class="row">'+esc(a.text)+'</div>').join('');
+}
+const status=e=>e.values[schema[e.kind].findIndex(n=>n.startsWith('状态|'))];
+const open=e=>e.kind==='缺陷'?status(e)!=='已关闭':e.kind==='需求评审'&&status(e)==='待确认';
+const forRow=r=>current().filter(e=>e.id===r.id);
+const phase=r=>forRow(r).find(e=>e.kind==='进度')?.values[0]||r.stage;
+function sceneStatus(r,s,name){
+  const v=book.results[r.id]?.records[name][s.id];
+  return !v?'无记录':v.signature!==s.signature?'版本变化，需复测':v.verdict||'未判定';
+}
+function item(e){
+  return '<div class="row"><small>'+esc(e.id+' · '+e.kind+' · '+e.time.slice(0,10))+'</small><p>'+
+    esc(e.values.join('　/　'))+'</p><button data-edit="'+book.events.indexOf(e)+'">追加更新</button></div>'
+}
+function items(arr){return arr.map(item).join('')||'<p class="muted">暂无已登记记录</p>'}
+function cumulative(r){
+  const a=r.ledger;
+  if(!a?.累计)return '<p class="muted">'+esc(a?.状态||'暂无累计测试档案')+'</p>';
+  const last=a.最近一轮;
+  let html='<h3>累计测试 · '+a.历史.length+' 个归档批次</h3><p>最近一次　'+esc(last.时间+' '+last.环境+' '+last.轮次)+'</p>';
+  html+='<p class="muted">最近一轮仅代表本次范围。以下按整场景核对，部分验证不计入整场景通过。</p>';
+  for(const env of ['test','uat']){
+    const v=a.累计[env];
+    html+='<details '+(env==='test'?'open':'')+'><summary>'+env.toUpperCase()+'　整场景通过 '+v.通过+'/'+v.范围+'　待核 '+v.待核.length+'</summary>';
+    for(const s of r.scenes){
+      const x=v.场景[s.id];
+      if(!x&&!v.待核.includes(s.id))continue;
+      html+='<p><b>'+esc(s.id+' '+s.title)+'</b>　'+esc(x?.结果||'无归档')+'<br>'+esc(x?.摘要||'')+' '+esc(x?.下一步||'')+'</p>';
+    }
+    html+='</details>';
+  }
+  html+='<h3>缺陷追踪 · 未关闭 '+a.未关闭+'</h3>';
+  for(const b of a.缺陷)html+='<p>'+esc([b.环境,b.场景,b.缺陷,b.状态,b.摘要].join(' · '))+'</p>';
+  html+='<p class="warn">'+esc(a.发布建议)+'　新增或变更报告 '+a.新增或变更报告.length+'，原报告缺失 '+a.原报告缺失.length+'</p>';
+  if(a.新增或变更报告.length||a.原报告缺失.length)
+    html+='<details><summary>查看报告变化</summary><p>'+esc([...a.新增或变更报告,...a.原报告缺失].join(' / '))+'</p></details>';
+  for(const h of [...a.历史].reverse()){
+    html+='<details><summary>'+esc([h.时间,h.环境,h.轮次].join(' · '))+'</summary>';
+    for(const x of h.明细)html+='<p>'+esc([x.场景,x.方式,x.缺陷||'',x.结果,x.摘要,x.下一步||''].filter(Boolean).join(' · '))+'<br><small>'+esc(x.依据.join(' / '))+'</small></p>';
+    html+='</details>';
+  }
+  return html;
+}
+function detail(r){
+  const log=forRow(r), tasks=log.filter(open), result=book.results[r.id];
+  let out='<small>需求 '+esc(r.id)+'　·　最近归档 '+esc(r.date)+'</small><h2>'+esc(r.title)+'</h2><p class="tag">'+esc(phase(r))+'</p>';
+  out+='<div class="flex">'+Object.entries(r.links).map(([k,v])=>'<a target="_blank" rel="noopener" href="'+esc(v)+'">'+esc(k)+' ↗</a>').join('')+'</div>';
+  if(r.warning)out+='<div class="warn">'+esc(r.warning)+'</div>';
+  out+=cumulative(r);
+  out+='<h3>当前待办</h3>'+items(tasks);
+  const attention=alerts().filter(a=>a.id===r.id);
+  if(attention.length)out+='<h3>导入快照需复核</h3>'+alertRows(attention);
+  if(r.questions.length)out+='<details><summary>原计划中的问题 · '+r.questions.length+' 条，需核实是否已解决</summary>'+r.questions.map(q=>'<p>'+esc(q)+'</p>').join('')+'</details>';
+  out+='<h3>测试与发布前核对</h3>';
+  const test=r.scenes.filter(s=>sceneStatus(r,s,'test')!=='通过');
+  if(r.estimate)out+='<p class="muted">计划建议 '+esc(r.estimate)+' 人时，实耗以个人填报为准</p>';
+  if(!result)out+='<p class="warn">尚未导入个人双环境快照。手工记录与累计档案分开核对。</p>';
+  else out+='<p class="warn">个人记录 · '+esc(result.导出时间||'时间未知')+'　test 未通过或无记录 '+test.length+' 项。请在需求看板核对复测范围、部署版本及未关闭缺陷。</p>';
+  if(result){
+    const picks=Array.isArray(result.复测建议)?result.复测建议.filter(x=>Array.isArray(x)&&typeof x[0]==='string'):[];
+    const must=r.scenes.filter(s=>s.priority==='P0'||picks.some(x=>x[0]===s.id)||result.records.test[s.id]?.defect);
+    const missing=must.filter(s=>sceneStatus(r,s,'uat')!=='通过').map(s=>s.id);
+    out+='<p>UAT 重点项未通过或未记录　'+esc(missing.join('、')||'暂无已识别项')+'</p>';
+    if(!picks.length)out+='<small>快照无复测建议，请回原计划核实复测范围。</small>';
+  }
+  const linked=new Set();
+  out+=r.scenes.map(s=>{
+    const association=log.find(e=>e.kind==='场景关联'&&e.values[0]===s.id);
+    const ids=association?association.values[2].split(/[,，、\s]+/):s.cases;
+    const mapping=ids.map(id=>{const c=r.cases[id]; if(c)linked.add(id);return id+' '+(c?'v'+c.version+' '+(c.script||'未绑脚本'):'待核对')});
+    const v=result?.records.test[s.id],u=result?.records.uat[s.id];
+    return '<div class="row"><b>'+esc([s.id,s.priority,s.title].join('　'))+'</b><p>'+esc('test '+sceneStatus(r,s,'test')+'　·　UAT '+sceneStatus(r,s,'uat')+'　'+[v?.defect,u?.defect].filter(Boolean).join(' / '))+'</p><small>'+
+      esc([association?.values[1]||s.rule||'待关联规则',mapping.join('、')||'待关联用例',s.impact,s.assets].filter(Boolean).join(' · '))+'</small></div>';
+  }).join('');
+  out+='<details><summary>未关联的登记用例</summary>'+Object.entries(r.cases).filter(([id])=>!linked.has(id)).map(([id,c])=>'<p>'+esc(id+'　'+(c.script||'未绑脚本'))+'</p>').join('')+'</details>';
+  return out+'<details><summary>全部个人记录与变更历史</summary>'+items(book.events.filter(e=>e.id===r.id).reverse())+'</details>';
+}
+function reports(){
+  const hours=current().filter(e=>e.kind==='工时'),sum=i=>hours.reduce((v,e)=>v+Number(e.values[i]),0).toFixed(1);
+  return '<h2>工时与工作记录</h2><p>个人登记累计 · 预计 '+sum(1)+' h　实际 '+sum(2)+' h</p>'+
+    '<p class="muted">仅按本人填报汇总，脚本耗时不计入。工作记录按北京时间显示。</p>'+
+    ['今日','近七天'].map((n,i)=>{
+      const start=new Date(Date.now()+8*3600000-i*6*86400000).toISOString().slice(0,10);
+      const lines=book.events.filter(e=>e.time.slice(0,10)>=start).map(e=>e.time.slice(0,10)+'　'+e.id+' '+e.kind+'　'+e.values.join(' / '));
+      return '<h3>'+n+'</h3><textarea rows="5" readonly style="width:100%">'+esc(lines.join('\n')||'暂无记录')+'</textarea>';
+    }).join('')+items(hours);
+}
+function render(){
+  const q=$('search').value.toLowerCase().trim();
+  const all=current();
+  const metrics=[['全部需求',rows.length],['待回归',all.filter(e=>e.kind==='缺陷'&&status(e)==='待回归').length],['未关闭缺陷',all.filter(e=>e.kind==='缺陷'&&open(e)).length],['待确认',all.filter(e=>e.kind==='需求评审'&&open(e)).length]];
+  $('stats').innerHTML=metrics.map(([k,n])=>'<button data-stat="'+k+'">'+k+'<b>'+n+'</b></button>').join('');
+  $('tabs').innerHTML=pages.map(p=>'<button data-tab="'+p+'" class="'+(p===tab?'on':'')+'">'+p+'</button>').join('');
+  const match=x=>JSON.stringify(x).toLowerCase().includes(q);
+  const shown=rows.filter(r=>match([r.id,r.title,r.ledger,forRow(r),book.results[r.id]]));
+  if(shown.length&&!shown.some(r=>r.id===selected))selected=shown[0].id;
+  $('list').innerHTML=shown.map(r=>'<button data-row="'+r.id+'" class="'+(selected===r.id?'selected':'')+'"><small>'+esc(r.id+' · '+phase(r))+'</small><br>'+esc(r.title)+'</button>').join('')||'没有匹配的需求';
+  $('new').disabled=!shown.length;
+  const r=shown.find(x=>x.id===selected);
+  if(tab===pages[0])$('detail').innerHTML=r?detail(r):'请调整搜索条件';
+  else if(tab===pages[5])$('detail').innerHTML=reports();
+  else {
+    const visible=all.filter(e=>match(e)&& (tab===pages[1]? open(e)&&(!filter||
+      (filter==='待回归'?status(e)==='待回归':filter==='待确认'?e.kind==='需求评审':e.kind==='缺陷')):e.kind===tab));
+    $('detail').innerHTML='<h2>'+esc(filter||tab)+'</h2><p class="muted">跨需求检索 · 点击左侧需求可返回详情。仅展示已登记信息，复用前核实有效性。</p>'+items(visible);
+    if(tab===pages[1]&&!filter){
+      const attention=alerts().filter(match);
+      if(attention.length)$('detail').innerHTML+='<h3>导入快照需复核</h3>'+alertRows(attention);
+    }
+  }
+}
+function fields(values=[]){
+  $('fields').innerHTML=schema[$('kind').value].map((f,i)=>{
+    const [name,...opts]=f.split('|');
+    const v=values[i]||'';
+    return '<label>'+name+(opts.length?'<select>'+opts.map(o=>'<option '+(v===o?'selected':'')+'>'+o+'</option>').join('')+'</select>':
+      name.includes('人时')?'<input required type="number" min="0" step="any" value="'+esc(v)+'">':
+      name.length>8?'<textarea required rows="3">'+esc(v)+'</textarea>':'<input required value="'+esc(v)+'">')+'</label>';
+  }).join('');
+}
+$('kind').innerHTML=Object.keys(schema).map(k=>'<option>'+k+'</option>').join('');
+$('kind').onchange=()=>fields();
+function edit(e){
+  $('heading').textContent='需求 '+(e?.id||selected)+' · 追加记录';
+  $('form').dataset.id=e?.id||selected;
+  $('kind').value=e?.kind||(schema[tab]?tab:'需求评审');
+  fields(e?.values);$('edit').showModal();
+}
+$('new').onclick=()=>edit();
+$('cancel').onclick=()=>$('edit').close();
+$('form').onsubmit=e=>{
+  e.preventDefault();
+  const values=Array.from($('fields').querySelectorAll('input,select,textarea'),v=>v.value.trim());
+  if(values.some(v=>!v))return;
+  const row={id:e.target.dataset.id,kind:$('kind').value,values,time:new Date(Date.now()+28800000).toISOString().slice(0,19)+'+08:00'};
+  save({...book,events:book.events.concat(row)});$('edit').close();
+};
+document.addEventListener('click',e=>{
+  const b=e.target.closest('button'); if(!b)return;
+  const d=b.dataset;
+  if(d.edit!==undefined){edit(book.events[Number(d.edit)]);return}
+  if(d.row){selected=d.row;tab=pages[0]}
+  else if(d.tab){tab=d.tab;filter=''}
+  else if(d.stat){filter=d.stat==='全部需求'?'':d.stat;tab=filter?pages[1]:pages[0];$('search').value=''}
+  else return;
+  render();
+});
+$('search').oninput=render;
+$('backup').onclick=()=>{
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify({portfolio:1,...book},null,2)],{type:'application/json'}));
+ a.download='ERP个人记录_'+Date.now()+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)
+};
+$('load').onclick=()=>$('file').click();
+$('file').onchange=async function(){
+ const f=this.files[0];this.value='';if(!f)return;
+ try{
+   const data=JSON.parse(await f.text());
+   if(data.portfolio===1){
+     const restored=validate({events:data.events,results:data.results});
+     if(confirm('用备份替换全部个人记录？请确认已先导出当前记录。'))save(restored);
+   }else{
+     const id=data.requirementId;
+     if(!rows.some(r=>r.id===id))throw Error('当前总览没有对应需求');
+     const next=validate({...book,results:{...book.results,[id]:data}});
+     if(book.results[id]&&!confirm('替换需求 '+id+' 的双环境快照？'))return;
+     selected=id;tab=pages[0];$('search').value='';save(next);
+   }
+ }catch(e){$('msg').textContent='未导入：'+e.message}
+};
+render();
+</script></html>

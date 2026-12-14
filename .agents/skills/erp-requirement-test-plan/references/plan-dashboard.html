@@ -1,0 +1,825 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>测试执行看板</title>
+<style>
+  :root{
+    --bg:#f5f6f8; --card:#ffffff; --ink:#1f2329; --muted:#646a73; --line:#e3e5e8;
+    --blue:#2563eb; --teal:#0d9488; --violet:#7c3aed; --amber:#d97706; --red:#dc2626; --slate:#475569;
+    --ok:#16a34a; --warn:#d97706; --bad:#dc2626;
+    --shadow:0 1px 2px rgba(16,24,40,.06),0 1px 3px rgba(16,24,40,.04);
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0;background:var(--bg);color:var(--ink);font-size:14px;line-height:1.65;
+    font-family:-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  a{color:var(--blue);text-decoration:none}
+  a:hover{text-decoration:underline}
+
+  .topbar{position:sticky;top:0;z-index:50;background:rgba(255,255,255,.92);backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
+  .topbar-inner{max-width:1280px;margin:0 auto;padding:10px 24px;display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+  .brand{font-weight:650;font-size:14px;letter-spacing:.2px}
+  .brand span{color:var(--muted);font-weight:400;margin-left:8px;font-size:12px}
+  .progress-wrap{flex:1;min-width:200px;display:flex;align-items:center;gap:10px}
+  .bar{flex:1;height:8px;border-radius:99px;background:#eceef1;overflow:hidden}
+  .bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--blue),#60a5fa);transition:width .25s ease}
+  .progress-text{font-variant-numeric:tabular-nums;font-size:12px;color:var(--muted);white-space:nowrap}
+  .counter{display:flex;gap:6px;font-size:12px}
+  .counter b{font-variant-numeric:tabular-nums}
+  .pill{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:99px;font-size:12px;border:1px solid transparent;white-space:nowrap}
+  .pill.ok{background:#ecfdf3;color:#15803d;border-color:#bbf7d0}
+  .pill.bad{background:#fef2f2;color:#b91c1c;border-color:#fecaca}
+  .pill.warn{background:#fffbeb;color:#b45309;border-color:#fde68a}
+
+  main{max-width:1280px;margin:0 auto;padding:24px 24px 96px}
+  section{margin-bottom:28px}
+
+  .hero{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:22px 24px;box-shadow:var(--shadow)}
+  .hero h1{margin:0 0 6px;font-size:22px;letter-spacing:-.2px}
+  .hero .sub{color:var(--muted);font-size:13px;margin-bottom:14px}
+  .chips{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px}
+  .chip{font-size:12px;padding:3px 10px;border-radius:99px;background:#f2f4f7;color:#344054;border:1px solid #e4e7ec}
+  .verdict-box{border-left:3px solid var(--blue);background:#f8faff;padding:12px 16px;border-radius:0 8px 8px 0;font-size:13.5px}
+  .verdict-box strong{color:var(--blue)}
+
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}
+  .stat{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px;box-shadow:var(--shadow)}
+  .stat .k{font-size:12px;color:var(--muted)}
+  .stat .v{font-size:24px;font-weight:680;letter-spacing:-.5px;margin-top:2px;font-variant-numeric:tabular-nums}
+  .stat .n{font-size:12px;color:var(--muted)}
+
+  .panel{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 20px;box-shadow:var(--shadow)}
+  .panel h2{margin:0 0 12px;font-size:16px;display:flex;align-items:center;gap:8px}
+  .panel h2 .hint{font-size:12px;font-weight:400;color:var(--muted)}
+  .howto{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}
+  .howto div{background:#fafbfc;border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-size:13px}
+  .howto b{display:block;font-size:12px;color:var(--muted);font-weight:600;margin-bottom:2px}
+  .howto b .subtle{display:inline-block;margin-left:6px;font-weight:400;font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:99px;padding:0 6px}
+
+  .waves{display:flex;flex-wrap:wrap;gap:8px}
+  .wave-link{display:flex;align-items:center;gap:8px;padding:7px 12px;border-radius:10px;border:1px solid var(--line);background:#fff;font-size:13px;color:var(--ink);box-shadow:var(--shadow)}
+  .wave-link:hover{border-color:#c7d2fe;text-decoration:none}
+  .wave-link em{font-style:normal;font-weight:700;color:var(--muted);font-size:12px}
+  .dot{width:8px;height:8px;border-radius:99px;display:inline-block}
+
+  .wave-block{margin-top:26px}
+  .wave-head{display:flex;align-items:baseline;gap:10px;margin:0 0 12px;padding-left:2px}
+  .wave-head h2{margin:0;font-size:16px;letter-spacing:-.2px}
+  .wave-head .meta{font-size:12px;color:var(--muted)}
+  .cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(420px,1fr));gap:14px}
+
+  .card{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--slate);border-radius:12px;padding:16px 18px;box-shadow:var(--shadow);transition:border-color .15s,box-shadow .15s}
+  .card[data-wave="A"]{border-left-color:var(--blue)}
+  .card[data-wave="B"]{border-left-color:var(--teal)}
+  .card[data-wave="C"]{border-left-color:var(--violet)}
+  .card[data-wave="D"]{border-left-color:var(--amber)}
+  .card[data-wave="E"]{border-left-color:var(--red)}
+  .card[data-wave="F"]{border-left-color:var(--slate)}
+  .card.is-done{border-left-color:var(--ok)}
+  .card.is-fail{border-left-color:var(--bad);background:#fffbfb}
+  .card.is-blocked{border-left-color:var(--warn);background:#fffdf7}
+  .card-head{display:flex;align-items:flex-start;gap:8px;margin-bottom:10px}
+  .sid{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;font-weight:700;color:#344054;background:#f2f4f7;border:1px solid #e4e7ec;border-radius:6px;padding:1px 6px;margin-top:2px;white-space:nowrap}
+  .card-head h3{margin:0;font-size:14.5px;flex:1;line-height:1.45}
+  .tags{display:flex;gap:4px;flex-shrink:0}
+  .tag{font-size:11px;padding:1px 7px;border-radius:99px;border:1px solid transparent;white-space:nowrap}
+  .tag.p1{background:#eef2ff;color:#3730a3;border-color:#c7d2fe}
+  .tag.p0{background:#fef2f2;color:#b91c1c;border-color:#fecaca}
+  .tag.covered{background:#ecfdf3;color:#15803d;border-color:#bbf7d0}
+  .tag.confirm{background:#fffbeb;color:#b45309;border-color:#fde68a}
+  .tag.na{background:#f2f4f7;color:#475467;border-color:#e4e7ec}
+
+  .fields{display:grid;grid-template-columns:92px 1fr;gap:6px 12px;margin:0;font-size:13px}
+  .fields dt{color:var(--muted);font-size:12.5px;padding-top:1px}
+  .fields dd{margin:0;min-width:0}
+  .fields dd ol,.fields dd ul{margin:0;padding-left:18px}
+  .fields dd li{margin:2px 0}
+  .field-good{background:#f6fdf8;border:1px solid #d8f3e0;border-radius:8px;padding:6px 10px}
+  .field-bad{background:#fff7f7;border:1px solid #fbe0e0;border-radius:8px;padding:6px 10px}
+  .field-warn{background:#fffdf4;border:1px solid #f6e7bd;border-radius:8px;padding:6px 10px}
+
+  .card-foot{display:flex;align-items:center;gap:10px;margin-top:12px;padding-top:10px;border-top:1px dashed var(--line);flex-wrap:wrap}
+  .exec{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:#344054;cursor:pointer;user-select:none;font-weight:600}
+  .exec input{width:15px;height:15px;accent-color:var(--ok);cursor:pointer}
+  .verdict{margin-left:auto;display:flex;align-items:center;gap:8px}
+  .verdict select,.verdict input{font:inherit;font-size:12.5px;padding:4px 8px;border:1px solid var(--line);border-radius:7px;background:#fff;color:var(--ink)}
+  .verdict input{width:150px}
+  .verdict select:focus,.verdict input:focus{outline:2px solid #c7d2fe;outline-offset:0;border-color:#a5b4fc}
+
+  .toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  .fbtn{font:inherit;font-size:12.5px;padding:5px 12px;border-radius:99px;border:1px solid var(--line);background:#fff;color:#344054;cursor:pointer}
+  .fbtn:hover{border-color:#c7d2fe}
+  .fbtn.active{background:var(--blue);border-color:var(--blue);color:#fff}
+  .ghost{margin-left:auto;font:inherit;font-size:12.5px;padding:5px 12px;border-radius:8px;border:1px solid var(--line);background:#fff;cursor:pointer;color:#344054}
+  .ghost:hover{border-color:#c7d2fe}
+
+  .table-wrap{overflow:auto;border:1px solid var(--line);border-radius:10px;max-height:560px}
+  table{border-collapse:collapse;width:100%;font-size:12.5px;background:#fff}
+  th,td{padding:8px 10px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}
+  th{background:#f9fafb;position:sticky;top:0;z-index:2;font-weight:650;white-space:nowrap}
+  tbody tr:hover{background:#fafbff}
+  .num{font-variant-numeric:tabular-nums;color:var(--muted);white-space:nowrap}
+  .nowrap{white-space:nowrap}
+
+  details.matrix{border:1px solid var(--line);border-radius:12px;background:var(--card);box-shadow:var(--shadow)}
+  details.matrix summary{cursor:pointer;padding:14px 18px;font-weight:650;font-size:14px;list-style:none;display:flex;align-items:center;gap:8px}
+  details.matrix summary::-webkit-details-marker{display:none}
+  details.matrix summary::before{content:"▸";color:var(--muted);transition:transform .15s}
+  details.matrix[open] summary::before{transform:rotate(90deg)}
+  details.matrix summary em{font-style:normal;font-weight:400;color:var(--muted);font-size:12px}
+  details.matrix .table-wrap{border:0;border-top:1px solid var(--line);border-radius:0 0 12px 12px}
+  details.matrix table{min-width:1480px}
+  details.matrix th{white-space:nowrap}
+  details.matrix td:nth-child(-n+9),
+  details.matrix td:nth-child(12),
+  details.matrix td:nth-child(13),
+  details.matrix td:nth-child(14){white-space:nowrap}
+
+  footer{max-width:1280px;margin:0 auto;padding:0 24px 40px;color:var(--muted);font-size:12px}
+
+  @media (max-width:720px){
+    .cards{grid-template-columns:1fr}
+    .fields{grid-template-columns:78px 1fr}
+    .verdict{margin-left:0}
+    .verdict input{width:110px}
+    main{padding:16px 14px 80px}
+    .topbar-inner{padding:8px 14px}
+  }
+  @media print{
+    .topbar,.toolbar,.ghost,.fbtn{display:none!important}
+    body{background:#fff}
+    .card,.panel,.hero,.stat,details.matrix{box-shadow:none;break-inside:avoid}
+    main{max-width:none;padding:0}
+  }
+  main>section,main>details{margin-bottom:14px}
+  .hero{background:#103e45;color:white;padding:20px 24px;border:0}
+  .hero h1{font-size:clamp(19px,2.1vw,26px);line-height:1.4}
+  .hero .verdict-box{border:0;background:none;padding:0;color:#d9f4ed;font-size:15px}
+  .hero nav{display:flex;flex-wrap:wrap;gap:10px;margin-top:16px}
+  .hero nav a{font-size:13px;font-weight:600;color:#edfffc;border:1px solid #548082;border-radius:7px;padding:5px 12px}
+  .hero nav a:first-child{background:#c5f2df;color:#103e45;border-color:#c5f2df}
+  [id]{scroll-margin-top:85px}
+  .brief-grid section{margin:0}
+  .brief-grid section+section{border-left:1px solid var(--line);padding-left:18px}
+  .stat{padding:10px 16px}
+  .stat .k,.stat .v{display:inline-block;vertical-align:middle}
+  .stat .v{font-size:18px;margin:0 0 0 12px}
+  .stat .n{margin-top:2px}
+  .panel:not([open]){padding:12px 18px}
+  @media(max-width:700px){.brief-grid section+section{border:0;padding:0}.stats{grid-template-columns:1fr 1fr}.stat{padding:8px}}
+  #lifecycle button{cursor:pointer;flex:1;min-width:210px;text-align:left;padding:14px;border:1px solid var(--line);background:white;border-radius:10px;color:inherit}
+  #lifecycle button[aria-pressed=true]{background:#e5f6f1;border-color:#117e71;color:#104942}
+  #lifecycle button span{display:block;font-size:13px;margin-top:6px}
+  #envHint,#changes,[data-context]{font-size:13px;color:#306467;margin:6px 0}
+  #stage{font-weight:650;margin-bottom:10px}
+  [data-past],#removed{white-space:pre-wrap;overflow-wrap:anywhere;color:#815208}
+  .brief-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(280px,100%),1fr));gap:18px}
+  .brief-grid section{min-width:0;overflow-wrap:anywhere}
+  .brief-grid h3{font-size:15px;color:#155e75;margin:0 0 6px}
+  .brief-grid p,#taskText{white-space:pre-wrap;margin:0;font:inherit}
+  .panel summary,.card summary{cursor:pointer;font-weight:600}
+  .panel summary{padding:4px 0}
+  .card summary{color:var(--blue);margin-bottom:8px}
+  .cards{align-items:start;grid-template-columns:repeat(auto-fit,minmax(min(470px,100%),1fr))}
+  .card-foot,.verdict{flex-wrap:wrap}
+  .verdict input[data-defect]{width:116px}
+  .verdict textarea,#taskText{border:1px solid var(--line);border-radius:8px;padding:10px;font:inherit;resize:vertical;color:inherit}
+  .verdict textarea{width:100%;min-height:54px}
+  #taskText{width:100%;margin:12px 0;background:#f8fafc}
+  #saveStatus,#feedback{font-size:13px;color:#146457}
+  #saveStatus.warn{color:#b42318}
+  #exportBtn,#copyTask{background:#135f64;color:white;border:0}
+  [hidden]{display:none!important}
+  @media(max-width:700px){.topbar{position:static}.card-foot,.verdict{width:100%}.fields{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="topbar-inner">
+    <div class="brand" id="brand"></div>
+    <div class="progress-wrap">
+      <div class="bar"><i id="bar"></i></div>
+      <div class="progress-text" id="progressText">0 / 0 场景已执行</div>
+    </div>
+    <div class="counter">
+      <span class="pill ok">通过 <b id="cPass">0</b></span>
+      <span class="pill bad">失败 <b id="cFail">0</b></span>
+      <span class="pill warn">阻塞 <b id="cBlock">0</b></span>
+    </div>
+  </div>
+</div>
+
+<main>
+  <section class="hero" id="hero"></section>
+  <section class="panel brief-grid" id="brief"></section>
+  <section class="panel" id="lifecycle">
+    <div id="stage"></div><div class="toolbar">
+    <button data-env="test" aria-pressed="true"><strong>01　test · 完整测试</strong><span id="testSummary"></span></button>
+    <button data-env="uat" aria-pressed="false"><strong>02　UAT · 发布前复测</strong><span id="uatSummary"></span></button>
+    </div><div id="envHint"></div><details><summary>发布前检查</summary><p id="releaseHints"></p></details><div id="changes"></div><div id="removed"></div>
+  </section>
+  <section class="stats" id="stats"></section>
+  <details class="panel" id="taskPanel" hidden>
+    <summary>复制 TAPD 任务描述</summary>
+    <textarea id="taskText" rows="8" readonly aria-label="TAPD 任务描述"></textarea>
+    <button class="ghost" id="copyTask">复制描述</button> <span id="feedback" role="status"></span>
+  </details>
+  <details class="panel"><summary>测试范围、主要风险和工时</summary><div id="scopeInfo"></div></details>
+  <section class="panel" id="pendingPanel"></section>
+
+  <section class="panel" id="precheckPanel">
+    <h2>准备数据 <span class="hint">先做条件已具备的场景</span></h2>
+    <div class="howto" id="precheck"></div>
+  </section>
+
+  <section class="panel" id="waveNavPanel">
+    <h2>按顺序测试</h2>
+    <div class="waves" id="waveNav"></div>
+  </section>
+
+  <section class="panel" id="toolbarPanel">
+    <div class="toolbar" style="flex:1">
+      <button class="fbtn active" data-filter="all">全部</button>
+      <button class="fbtn" data-filter="todo">未执行</button>
+      <button class="fbtn" data-filter="fail">失败</button>
+      <button class="fbtn" data-filter="blocked">阻塞</button>
+      <button class="fbtn" data-filter="confirm">待确认</button>
+      <button class="fbtn" data-filter="high">高风险 P0 / P1</button>
+      <button class="fbtn" data-filter="recommended">UAT 推荐</button>
+      <select id="readyFilter" aria-label="准备情况"><option value="">全部准备状态</option>
+        <option>可直接测试</option><option>可提前准备</option><option>待开发或部署</option>
+        <option>待业务确认</option><option>待补充数据</option><option>待页面核实</option></select>
+      <button class="ghost" id="exportBtn">导出双环境记录</button>
+      <button class="ghost" id="importBtn">导入记录</button><input type="file" id="importFile" accept=".json" hidden>
+      <button class="ghost" id="resetBtn" style="margin-left:auto">清空当前环境</button>
+    </div>
+  </section>
+
+  <p id="saveStatus" role="status">手工记录仅保存在当前浏览器，与自动化结果分开。换设备前请导出。</p>
+  <p hidden id="emptyFilter">没有符合条件的测试项。</p>
+  <div id="sceneWaves"></div>
+
+  <details class="matrix" id="matrixPanel">
+    <summary id="matrixSummary">附录 · 需求与场景矩阵</summary>
+    <div class="table-wrap" id="matrixTable"></div>
+  </details>
+
+  <section class="panel" id="exclusionsPanel"></section>
+  <section class="panel" id="regressionPanel"></section>
+  <section class="panel" id="revisionsPanel" style="display:none"></section>
+</main>
+
+<footer id="foot"></footer>
+
+<script>
+var PLAN = __PLAN_DATA__;
+
+(function () {
+  var $ = function (sel, root) { return (root || document).querySelector(sel); };
+  var esc = function (value) {
+    return String(value == null ? '' : value).replace(/[&<>"]/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
+    });
+  };
+  var rich = function (value) {
+    return esc(value).replace(/&lt;br\s*\/?&gt;/gi, '<br>');
+  };
+
+  var WAVE_COLORS = { A: 'var(--blue)', B: 'var(--teal)', C: 'var(--violet)', D: 'var(--amber)', E: 'var(--red)', F: 'var(--slate)' };
+  var waveColor = function (key) { return WAVE_COLORS[key] || 'var(--slate)'; };
+
+  function tableHtml(table, options) {
+    if (!table || !table.headers || !table.headers.length) return '<p class="sub">（无表格数据）</p>';
+    options = options || {};
+    var head = '<tr>' + table.headers.map(function (h) { return '<th>' + esc(h) + '</th>'; }).join('') + '</tr>';
+    var body = table.rows.map(function (row) {
+      return '<tr>' + row.map(function (cell, index) {
+        var cls = options.nowrapFirst && index === 0 ? ' class="num"' : '';
+        return '<td' + cls + '>' + rich(cell) + '</td>';
+      }).join('') + '</tr>';
+    }).join('');
+    return '<div class="table-wrap"' + (options.maxHeight === false ? ' style="max-height:none"' : '') + '><table><thead>' + head + '</thead><tbody>' + body + '</tbody></table></div>';
+  }
+
+  function renderHero() {
+    var s = PLAN.stats || {};
+    var scope = PLAN.scope || {};
+    var html = '<h1>' + esc(PLAN.title) + '</h1>';
+    if (PLAN.conclusion) html += '<div class="verdict-box">' + rich(PLAN.conclusion) + '</div>';
+    html += '<nav><a href="#toolbarPanel">开始测试 ↓</a><a href="#precheckPanel">准备数据</a>' +
+      (s.pending ? '<a href="#pendingPanel">待确认 ' + esc(s.pending) + '</a>' : '') +
+      (PLAN.task ? '<a href="#taskPanel" id="jumpTask">TAPD 描述</a>' : '') + '</nav>';
+    $('#hero').innerHTML = html;
+    if ($('#jumpTask')) $('#jumpTask').onclick = function () { $('#taskPanel').open = true; };
+    var brandName = /^[0-9]+$/.test(PLAN.requirementId) ? '需求 ' + PLAN.requirementId : '个人工作台';
+    $('#brand').innerHTML = esc(brandName) + '<span>测试执行看板' + (PLAN.revision ? ' · ' + esc(PLAN.revision) : '') + '</span>';
+    document.title = PLAN.title + ' · 测试执行看板';
+  }
+
+  function renderStats() {
+    var s = PLAN.stats || {};
+    var cards = [
+      ['覆盖场景', s.scenes, (s.covered || 0) + ' 项可判定 · ' + (s.confirm || 0) + ' 项待确认'],
+      ['测试分组', s.waves, (PLAN.waves || []).map(function (w) { return w.key; }).filter(Boolean).join(' → ')],
+      ['需要确认', s.pending, '仅影响相关测试项'],
+      ['建议工时', (s.hours || '—') + ' h', '含执行、回归与报告']
+    ];
+    $('#stats').innerHTML = cards.map(function (c) {
+      return '<div class="stat"><div class="k">' + esc(c[0]) + '</div><div class="v">' + esc(c[1]) +
+        '</div><div class="n">' + esc(c[2]) + '</div></div>';
+    }).join('');
+  }
+
+  function renderPrecheck() {
+    var items = PLAN.precheck || [];
+    if (!items.length) { $('#precheckPanel').style.display = 'none'; return; }
+    $('#precheck').innerHTML = items.map(function (item) {
+      var parts = String(item).split('：');
+      var label = parts.length > 1 ? parts[0] : '';
+      var text = parts.length > 1 ? parts.slice(1).join('：') : item;
+      return '<div><b>' + esc(label || '检查') + '</b>' + esc(text) + '</div>';
+    }).join('');
+  }
+
+  function waveHours(key) {
+    var table = PLAN.waveTable;
+    if (!table || !table.rows) return '';
+    for (var i = 0; i < table.rows.length; i++) {
+      var row = table.rows[i];
+      if (row[0] && row[0].trim().charAt(0) === key) {
+        return row[row.length - 1] || '';
+      }
+    }
+    return '';
+  }
+
+  function renderWaveNav() {
+    var waves = PLAN.waves || [];
+    if (!waves.length) { $('#waveNavPanel').style.display = 'none'; return; }
+    $('#waveNav').innerHTML = waves.map(function (wave) {
+      var hours = waveHours(wave.key);
+      return '<a class="wave-link" href="#wave-' + esc((wave.key || '').toLowerCase()) + '">' +
+        '<span class="dot" style="background:' + waveColor(wave.key) + '"></span>' +
+        '<em>' + esc(wave.key) + '</em> ' + esc(wave.title) +
+        (hours ? ' <span class="num">' + esc(hours) + '</span>' : '') + '</a>';
+    }).join('');
+  }
+
+  function tagClass(status) {
+    if (!status) return 'na';
+    if (status.indexOf('covered') === 0) return 'covered';
+    if (status.indexOf('needs_confirmation') === 0) return 'confirm';
+    return 'na';
+  }
+
+  function renderCard(scene) {
+    var f = scene.fields || {};
+    var steps = f['步骤'];
+    var stepHtml = Array.isArray(steps) && steps.length
+      ? '<ol>' + steps.map(function (s) { return '<li>' + rich(s) + '</li>'; }).join('') + '</ol>'
+      : rich(steps || '');
+    var rows = [
+      ['规则编号', f['规则编号'] || '', ''],
+      ['关联用例', f['关联用例'] || '', ''],
+      ['关联影响', f['关联影响'] || '', ''],
+      ['复用资料', f['复用资料'] || '', ''],
+      ['依据', f['依据'] || '', ''],
+      ['实际入口', f['实际入口'] || '', ''],
+      ['业务规则', f['业务规则'] || '', ''],
+      ['数据准备', f['数据准备'] || '', ''],
+      ['目标', f['目标'] || '', ''],
+      ['前置', f['前置'] || '', ''],
+      ['数据', f['数据'] || '', ''],
+      ['步骤', stepHtml, 'raw'],
+      ['通过标准', f['通过标准'] || '', 'field-good'],
+      ['失败即缺陷', f['失败即缺陷'] || '', 'field-bad'],
+      ['待确认', f['待确认'] || '', 'field-warn'],
+      ['自动化', (f['自动化候选'] || f['自动化'] || f['测试方式'] || '未标注') +
+        (PLAN.changes?.['自动化复核']?.includes(scene.id) ? ' · 建议有变，请复核脚本' : ''), '']
+    ];
+    var fieldsHtml = rows.map(function (row) {
+      if (!row[1]) return '';
+      var value = row[2] === 'raw' ? row[1] : rich(row[1]);
+      var cls = (row[2] && row[2] !== 'raw') ? ' class="' + row[2] + '"' : '';
+      return '<dt>' + esc(row[0]) + '</dt><dd' + cls + '>' + value + '</dd>';
+    }).join('');
+
+    return '<article class="card" data-wave="' + esc(scene.wave) + '" data-scene="' + esc(scene.id) + '">' +
+      '<div class="card-head"><span class="sid">' + esc(scene.id) + '</span><h3>' + esc(scene.title) + '</h3>' +
+      '<div class="tags">' +
+      (scene.priority ? '<span class="tag p' + esc(String(scene.priority).toLowerCase().replace('p', '')) + '">' + esc(scene.priority) + '</span>' : '') +
+      (scene.status ? '<span class="tag ' + tagClass(scene.status) + '">' + esc(({covered:'可判定',needs_confirmation:'待确认',excluded:'不在范围'})[scene.status] || '需复核') + '</span>' : '') +
+      '</div></div>' +
+      '<div data-context></div><details data-history hidden><summary>历史结论</summary><div data-past></div></details>' +
+      '<details><summary>查看步骤和判断标准</summary><dl class="fields">' + fieldsHtml + '</dl></details>' +
+      '<div class="card-foot"><label class="exec"><input type="checkbox" data-check="' + esc(scene.id) + '"> 已执行</label>' +
+      '<div class="verdict"><select data-verdict="' + esc(scene.id) + '"><option value="">结论未填</option>' +
+      '<option>通过</option><option>失败</option><option>阻塞</option><option>待确认</option></select>' +
+      '<input data-defect aria-label="缺陷编号" placeholder="缺陷编号">' +
+      '<textarea data-note rows="1" aria-label="测试备注" placeholder="测试备注（请勿填写敏感数据）"></textarea></div></div>' +
+      '</article>';
+  }
+
+  function renderScenes() {
+    var waves = PLAN.waves || [];
+    $('#sceneWaves').innerHTML = waves.map(function (wave) {
+      return '<div class="wave-block" id="wave-' + esc((wave.key || '').toLowerCase()) + '">' +
+        '<div class="wave-head"><h2>第 ' + esc(wave.key) + ' 组 · ' + esc(wave.title) + '</h2>' +
+        (wave.meta ? '<span class="meta">' + esc(wave.meta) + '</span>' : '') + '</div>' +
+        '<div class="cards">' + (wave.scenes || []).map(renderCard).join('') + '</div></div>';
+    }).join('');
+  }
+
+  function renderPending() {
+    var table = PLAN.pending;
+    if (!table || !table.headers || !table.rows || !table.rows.length) { $('#pendingPanel').style.display = 'none'; return; }
+    $('#pendingPanel').innerHTML = '<h2>需要确认 <span class="hint">先测其他不受影响的场景</span></h2>' +
+      tableHtml(table, { nowrapFirst: true });
+  }
+
+  function renderMatrix() {
+    var table = PLAN.matrix;
+    if (!table || !table.headers || !table.rows || !table.rows.length) { $('#matrixPanel').style.display = 'none'; return; }
+    $('#matrixSummary').innerHTML = '附录 · 需求与场景矩阵 <em>' + table.rows.length + ' 行 × ' +
+      table.headers.length + ' 字段，仅供检索，执行请看上面的卡</em>';
+    $('#matrixTable').innerHTML = '<table><thead><tr>' + table.headers.map(function (h) { return '<th>' + esc(h) + '</th>'; }).join('') +
+      '</tr></thead><tbody>' + table.rows.map(function (row) {
+        return '<tr>' + row.map(function (cell) { return '<td>' + rich(cell) + '</td>'; }).join('') + '</tr>';
+      }).join('') + '</tbody></table>';
+  }
+
+  function renderExclusions() {
+    var table = PLAN.exclusions;
+    if (!table || !table.rows || !table.rows.length) { $('#exclusionsPanel').style.display = 'none'; return; }
+    var items = table.rows.map(function (row) {
+      var kind = row[1] || '';
+      var reason = row[2] || row[1] || '';
+      var impact = row[3] ? '（影响：' + row[3] + '）' : '';
+      return '<div><b>' + esc(row[0]) +
+        (kind ? '<span class="subtle">' + esc(kind) + '</span>' : '') +
+        '</b>' + esc(reason) + esc(impact) + '</div>';
+    }).join('');
+    $('#exclusionsPanel').innerHTML = '<h2>排除项和未决问题 <span class="hint">没做不是漏测，是明确不做；待确认项见上方阻塞表</span></h2><div class="howto">' + items + '</div>';
+  }
+
+  function renderRegression() {
+    var items = PLAN.regression || [];
+    if (!items.length) { $('#regressionPanel').style.display = 'none'; return; }
+    $('#regressionPanel').innerHTML = '<h2>回归范围</h2><div class="howto">' +
+      items.map(function (item, index) { return '<div><b>' + (index + 1) + '</b>' + esc(item) + '</div>'; }).join('') + '</div>';
+  }
+
+  function renderRevisions() {
+    var table = PLAN.revisions;
+    if (!table || !table.rows || !table.rows.length) { return; }
+    $('#revisionsPanel').style.display = '';
+    $('#revisionsPanel').innerHTML = '<h2>修订记录</h2>' + tableHtml(table, { maxHeight: false });
+  }
+
+  function renderFooter() {
+    $('#foot').textContent = (PLAN.title || '') + (PLAN.revision ? ' · ' + PLAN.revision : '') +
+      ' · 个人记录不上传。导出的文件包含备注，请妥善保管。';
+  }
+
+  // ---------------- 状态 ----------------
+  var env = 'test';
+  var ledger = {test:{},uat:{}};
+  var state = ledger.test;
+  var scenes = new Map(PLAN.scenes.map(s => [s.id, s]));
+  var keyFor = edition => 'erp-board-v2:' + PLAN.requirementId + ':' + edition;
+  var KEY = keyFor(PLAN.edition || PLAN.sourceName);
+  function cleanRecord(row) {
+    if (!row || typeof row !== 'object' || !['','通过','失败','待确认','阻塞'].includes(row.verdict) ||
+        typeof row.done !== 'boolean' || typeof row.note !== 'string' || typeof row.defect !== 'string' ||
+        typeof row.signature !== 'string') throw Error('记录格式不正确');
+    return {verdict:row.verdict, done:row.done, note:row.note, defect:row.defect, signature:row.signature};
+  }
+  function snapshot(row) {
+    return (row.verdict || (row.done ? '已执行' : '未执行')) + ' ' + row.defect + ' ' + row.note;
+  }
+  function restore(data, legacyEnv) {
+    var next = {test:{},uat:{}};
+    if (!data || data.来源 !== '个人手工记录') throw Error('请选择个人记录 JSON');
+    if (data.version === 2) {
+      if (data.requirementId !== PLAN.requirementId) throw Error('需求编号不一致');
+      ['test','uat'].forEach(function (name) {
+        var rows = data.records[name];
+        if (!rows || typeof rows !== 'object' || Array.isArray(rows)) throw Error('缺少环境记录');
+        Object.keys(rows).forEach(function (id) {
+          if (!/^S\d+$/.test(id)) throw Error('场景编号不正确');
+          var row = cleanRecord(rows[id]);
+          var history = rows[id].history || [];
+          if (!Array.isArray(history) || history.some(h => typeof h !== 'string')) throw Error('历史记录格式不正确');
+          row.history = history.slice();
+          var scene = scenes.get(id);
+          if (scene && scene.signature !== row.signature) {
+            if (row.done || row.verdict || row.note || row.defect) row.history.push('规则或执行条件变化，原结论待复核 · ' + snapshot(row));
+            row.done = false; row.verdict = ''; row.note = ''; row.defect = ''; row.signature = scene.signature;
+          }
+          next[name][id] = row;
+        });
+      });
+    } else {
+      if (!legacyEnv || data.计划 !== PLAN.sourceName || !Array.isArray(data.场景)) throw Error('旧记录只可导回同名计划，请核实环境');
+      data.场景.forEach(function (item) {
+        var scene = scenes.get(item.编号);
+        if (!scene || scene.title !== item.名称 || next[legacyEnv][scene.id]) throw Error('旧场景与当前计划不一致');
+        var legacy = cleanRecord({done:item.已执行, verdict:item.结论 === '未填写' ? '' : item.结论,
+          defect:item.缺陷编号, note:item.备注, signature:scene.signature});
+        next[legacyEnv][scene.id] = {done:false, verdict:'', defect:'', note:'', signature:scene.signature,
+          history:['旧记录无规则指纹，请复核 · ' + snapshot(legacy)]};
+      });
+    }
+    ledger = next; state = ledger[env];
+  }
+  function backup() {
+    return {version:2, requirementId:PLAN.requirementId, 来源:'个人手工记录', 计划:PLAN.sourceName,
+      修订:PLAN.revision, edition:PLAN.edition, records:ledger,
+      场景名称:Object.fromEntries(PLAN.scenes.map(s => [s.id,s.title]))};
+  }
+  try {
+    var prior = localStorage.getItem(KEY);
+    if (!prior && PLAN.previousEdition) prior = localStorage.getItem(keyFor(PLAN.previousEdition));
+    if (prior) restore(JSON.parse(prior));
+    if (prior && !localStorage.getItem(KEY)) $('#saveStatus').textContent = '已读取上版记录。变更项需重测，其他结论仅供个人追踪。';
+  } catch (e) {
+    $('#saveStatus').classList.add('warn');
+    $('#saveStatus').textContent = '未能恢复本地记录，请检查备份或导入 JSON。';
+  }
+  function reason(id) {
+    var scene = scenes.get(id), f = scene.fields, row = ledger.test[id] || {};
+    var why = [];
+    if (scene.priority === 'P0') why.push('P0');
+    if (scene.priority === 'P1' && !['否','不复测'].includes(f['UAT复测'])) {
+      var group = s => s.fields['复测分组'] || s.wave;
+      var representative = PLAN.scenes.find(s => s.priority === 'P1' && group(s) === group(scene)
+        && !['否','不复测'].includes(s.fields['UAT复测']));
+      if (representative === scene) why.push('同组代表');
+    }
+    if (ledger.uat[id]?.verdict && ledger.uat[id].verdict !== '通过') why.push('UAT 遗留');
+    if (ledger.uat[id]?.defect) why.push('UAT 缺陷');
+    if (f['UAT复测'] && !['否','不复测'].includes(f['UAT复测']) && f['UAT复测'] !== '按风险') why.push(f['UAT复测']);
+    if (row.defect || row.verdict === '失败' || (row.history || []).some(h=>h.includes('失败'))) why.push('test 缺陷 ' + (row.defect || ''));
+    if (PLAN.changes && PLAN.changes['新增'].includes(id)) why.push('新增场景');
+    if (PLAN.changes && PLAN.changes['需重测'].includes(id)) why.push('规则或执行条件有变化，需重测');
+    return why.join(' · ');
+  }
+  function readiness(scene) {
+    return scene.fields[env === 'test' ? 'test准备' : 'UAT准备'] ||
+      (scene.status === 'needs_confirmation' ? '待业务确认' : '待页面核实');
+  }
+  function switchTo(name) {
+    env = name; state = ledger[name];
+    document.querySelectorAll('[data-env]').forEach(b => b.setAttribute('aria-pressed',String(b.dataset.env === env)));
+    cards.forEach(function (card) {
+      var row = entry(card.dataset.scene);
+      card.querySelector('[data-check]').checked = row.done;
+      card.querySelector('[data-verdict]').value = row.verdict;
+      card.querySelector('[data-defect]').value = row.defect;
+      card.querySelector('[data-note]').value = row.note;
+    });
+    refresh();
+  }
+  function recordVerdict(id, verdict, done) {
+    var row = entry(id);
+    if (row.verdict && row.verdict !== verdict) (row.history ||= []).push(snapshot(row));
+    if (env === 'test' && row.verdict !== verdict && ledger.uat[id] && ledger.uat[id].verdict === '通过') {
+      var other = ledger.uat[id];
+      (other.history ||= []).push('test 结论变更前 · ' + snapshot(other));
+      other.verdict = ''; other.done = false;
+    }
+    row.done = done; row.verdict = verdict;
+    save(); refresh();
+  }
+  function showLifecycle() {
+    var openTest = PLAN.scenes.filter(s=>ledger.test[s.id]?.verdict !== '通过');
+    var recommended = PLAN.scenes.filter(s=>reason(s.id));
+    var openUat = recommended.filter(s=>ledger.uat[s.id]?.verdict !== '通过');
+    var pending = PLAN.scenes.filter(s=>s.status !== 'covered');
+    var issues = [
+      ['test 未通过或未记录',openTest],['UAT 待复核',openUat],['计划依据需复核',pending]
+    ].filter(x=>x[1].length).map(x=>x[0]+' '+x[1].map(s=>s.id).join('、'));
+    if(!recommended.length) issues.push('请明确 UAT 核心场景');
+    $('#releaseHints').textContent = (issues.join('　') || '已记录场景无未通过项') +
+      '。发布前另核实部署版本、缺陷关闭和遗留风险。个人记录不代表验收。';
+    $('#stage').textContent = '计划阶段 · ' + PLAN.stage;
+    $('#changes').textContent = Object.entries(PLAN.changes || {}).map(([k,v])=> k + ' ' + (v.join('、') || '无')).join('　');
+    ['test','uat'].forEach(function (name) {
+      var all = PLAN.scenes.filter(s=> name === 'test' || reason(s.id));
+      var passed = all.filter(s=>ledger[name][s.id]?.verdict === '通过').length;
+      var failed = PLAN.scenes.filter(s=>ledger[name][s.id]?.verdict === '失败').length;
+      $('#'+name+'Summary').textContent = (name==='uat'?'推荐项 ':'全部 ') + passed + '/' + all.length + ' 通过 · 失败 ' + failed;
+    });
+    $('#envHint').textContent = env === 'test' ? '先在 test 完整验证。切换环境不会复制结论。' :
+      'UAT 仅在 test 验证通过且已部署后复测。重新核实角色、配置和数据。推荐范围可扩大。';
+    $('#removed').textContent = Object.entries(ledger[env]).filter(([id])=>!scenes.has(id))
+      .map(([id,row])=>'已移出 '+id+' · '+snapshot(row)).join(' / ');
+  }
+  var cards = [];
+  var bar = $('#bar');
+  var progressText = $('#progressText');
+  var cPass = $('#cPass');
+  var cFail = $('#cFail');
+  var cBlock = $('#cBlock');
+
+  function save() {
+    try {
+      localStorage.setItem(KEY, JSON.stringify(backup()));
+      $('#saveStatus').classList.remove('warn');
+      $('#saveStatus').textContent = '个人记录已保存到当前浏览器，未上传。退出前可导出备份。';
+    } catch (e) {
+      $('#saveStatus').classList.add('warn');
+      $('#saveStatus').textContent = '浏览器无法保存。记录仅在当前页有效，请先导出再关闭。';
+    }
+  }
+  function entry(scene) {
+    if (!state[scene]) state[scene] = { done: false, verdict: '', note: '', defect:'', signature:scenes.get(scene).signature };
+    return state[scene];
+  }
+  function paint(card) {
+    var e = entry(card.getAttribute('data-scene'));
+    var id = card.dataset.scene, scene = scenes.get(id);
+    var other = env === 'test' ? 'uat' : 'test';
+    card.querySelector('[data-context]').textContent = readiness(scene) + '　' +
+      other.toUpperCase() + '：' + (ledger[other][id]?.verdict || '未填写') +
+      (reason(id) ? '　建议复测：'+reason(id) : '');
+    card.querySelector('[data-history]').hidden = !e.history?.length;
+    card.querySelector('[data-past]').textContent = (e.history || []).join('\n');
+    card.classList.toggle('is-fail', e.verdict === '失败');
+    card.classList.toggle('is-blocked', e.verdict === '阻塞');
+    card.classList.toggle('is-done', e.verdict === '通过' || (!!e.done && !e.verdict));
+  }
+  function refresh() {
+    var done = 0, pass = 0, fail = 0, block = 0;
+    cards.forEach(function (card) {
+      var e = entry(card.getAttribute('data-scene'));
+      if (e.done) done++;
+      if (e.verdict === '通过') pass++;
+      if (e.verdict === '失败') fail++;
+      if (e.verdict === '阻塞') block++;
+      paint(card);
+    });
+    var total = cards.length || 1;
+    bar.style.width = Math.round(done / total * 100) + '%';
+    showLifecycle();
+    progressText.textContent = env + '　' + done + ' / ' + cards.length + ' 场景已执行';
+    cPass.textContent = pass;
+    cFail.textContent = fail;
+    cBlock.textContent = block;
+    $('.fbtn.active').click();
+  }
+
+  function bindCards() {
+    cards = [].slice.call(document.querySelectorAll('.card'));
+    cards.forEach(function (card) {
+      var scene = card.getAttribute('data-scene');
+      var box = card.querySelector('[data-check]');
+      var sel = card.querySelector('[data-verdict]');
+      var note = card.querySelector('[data-note]');
+      var e = entry(scene);
+      box.checked = !!e.done;
+      sel.value = e.verdict || '';
+      note.value = e.note || '';
+      card.querySelector('[data-defect]').value = e.defect || '';
+      card.querySelector('[data-defect]').addEventListener('input', function () {
+        entry(scene).defect = this.value; save(); refresh();
+      });
+      box.addEventListener('change', function () {
+        if (!box.checked && ['通过','失败'].includes(sel.value)) sel.value = '';
+        recordVerdict(scene,sel.value,box.checked);
+      });
+      sel.addEventListener('change', function () {
+        if (['通过','失败'].includes(sel.value)) box.checked = true;
+        recordVerdict(scene,sel.value,box.checked);
+      });
+      note.addEventListener('input', function () { entry(scene).note = note.value; save(); });
+    });
+  }
+
+  function bindFilters() {
+    [].slice.call(document.querySelectorAll('.fbtn')).forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        [].slice.call(document.querySelectorAll('.fbtn')).forEach(function (b) { b.classList.remove('active'); });
+        btn.classList.add('active');
+        var f = btn.getAttribute('data-filter');
+        cards.forEach(function (card) {
+          var e = entry(card.getAttribute('data-scene'));
+          var show = true;
+          if (f === 'todo') show = !e.done;
+          else if (f === 'fail') show = e.verdict === '失败';
+          else if (f === 'blocked') show = e.verdict === '阻塞';
+          else if (f === 'confirm') show = e.verdict === '待确认' || (!e.verdict && !!card.querySelector('.tag.confirm'));
+          else if (f === 'high') show = !!card.querySelector('.tag.p0,.tag.p1');
+          else if (f === 'recommended') show = !!reason(card.dataset.scene);
+          var ready = $('#readyFilter').value;
+          if (ready) show = show && readiness(scenes.get(card.dataset.scene)) === ready;
+          card.style.display = show ? '' : 'none';
+        });
+        $('#emptyFilter').hidden = cards.some(function (c) { return c.style.display !== 'none'; });
+        [].slice.call(document.querySelectorAll('.wave-block')).forEach(function (block) {
+          var visible = [].slice.call(block.querySelectorAll('.card')).some(function (c) { return c.style.display !== 'none'; });
+          block.style.display = visible ? '' : 'none';
+        });
+      });
+    });
+  }
+
+  function bindReset() {
+    $('#resetBtn').addEventListener('click', function () {
+      if (!confirm('仅清空 '+env+' 的全部个人记录和历史？请先导出备份。')) return;
+      state = ledger[env] = {};
+      save();
+      cards.forEach(function (card) {
+        card.querySelector('[data-check]').checked = false;
+        card.querySelector('[data-verdict]').value = '';
+        card.querySelector('[data-note]').value = '';
+        card.querySelector('[data-defect]').value = '';
+        card.classList.remove('is-done', 'is-fail', 'is-blocked');
+      });
+      refresh();
+    });
+  }
+
+  $('#brief').innerHTML = (PLAN.brief || []).map(function (part) {
+    return '<section><h3>' + esc(part.heading) + '</h3><p>' + rich(part.text) + '</p>' +
+      part.tables.map(function (t) { return tableHtml(t); }).join('') + '</section>';
+  }).join('');
+  $('#brief').hidden = !$('#brief').innerHTML;
+  var scope = PLAN.scope || {};
+  $('#scopeInfo').innerHTML = [['测试',scope.test],['不测',scope.notTest],['例外',scope.exception]]
+    .filter(function (row) { return row[1]; })
+    .map(function (row) { return '<p><b>' + row[0] + '</b>　' + rich(row[1]) + '</p>'; }).join('') +
+    tableHtml(PLAN.risks) + tableHtml(PLAN.effort);
+  if (PLAN.task) {
+    $('#taskPanel').hidden = false;
+    $('#taskText').value = PLAN.task;
+    $('#copyTask').onclick = async function () {
+      try {
+        await navigator.clipboard.writeText(PLAN.task);
+        $('#feedback').textContent = '已复制';
+      } catch (e) {
+        $('#taskText').select();
+        $('#feedback').textContent = '已选中描述，请按 Ctrl+C 复制';
+      }
+    };
+  }
+  document.querySelectorAll('[data-env]').forEach(function (button) {
+    button.onclick = function () {
+      $('#readyFilter').value = '';
+      switchTo(button.dataset.env);
+      var choose = env === 'uat' && PLAN.scenes.some(s=>reason(s.id)) ? 'recommended' : 'all';
+      document.querySelector('[data-filter="'+choose+'"]').click();
+    };
+  });
+  $('#readyFilter').onchange = refresh;
+  $('#importBtn').onclick = () => $('#importFile').click();
+  $('#importFile').onchange = async function () {
+    var file = this.files[0];
+    this.value = '';
+    if (!file) return;
+    try {
+      var data = JSON.parse(await file.text());
+      var legacy = data.version !== 2;
+      if (legacy && data.version != null) throw Error('不支持的记录版本');
+      if (!confirm((legacy ? '旧记录将归入 '+env+'。' : '') +
+        '导入将替换当前计划的个人记录。确认已备份并核实来源？')) return;
+      var kept = ledger[env === 'test' ? 'uat':'test'];
+      restore(data,legacy ? env : null);
+      if (legacy) ledger[env === 'test' ? 'uat':'test'] = kept;
+      switchTo(env); save();
+    } catch (error) { alert('导入失败：'+error.message); }
+  };
+  $('#exportBtn').onclick = function () {
+    var data = backup();
+    data.复测建议 = PLAN.scenes.filter(s=>reason(s.id)).map(s=>[s.id,reason(s.id)]);
+    data.导出时间 = new Date().toISOString();
+    var link = document.createElement('a');
+    link.href = URL.createObjectURL(new Blob([JSON.stringify(data,null,2)], {type:'application/json'}));
+    link.download = PLAN.requirementId + '_个人测试记录_' + Date.now() + '.json';
+    link.click();
+    setTimeout(function () { URL.revokeObjectURL(link.href); }, 1000);
+  };
+  renderHero();
+  renderStats();
+  renderPrecheck();
+  renderWaveNav();
+  renderScenes();
+  renderPending();
+  renderMatrix();
+  renderExclusions();
+  renderRegression();
+  renderRevisions();
+  renderFooter();
+  bindCards();
+  bindFilters();
+  bindReset();
+  refresh();
+})();
+</script>
+</body>
+</html>

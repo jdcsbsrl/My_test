@@ -1,0 +1,356 @@
+# -*- coding: utf-8 -*-
+"""tools/plan_to_html.py 的单元测试：只验证解析与注入，不渲染浏览器。"""
+
+import pytest
+
+from tools.plan_to_html import PlanFormatError, build, dossier, parse_plan, render_html, task_description
+
+SAMPLE_PLAN = """# 需求 999999 示例需求 测试计划（修订 02）
+
+## 摘要
+
+### 一句话结论
+
+入口可测，字段口径缺失。
+
+### 测什么 / 不测什么
+
+- 测：S1、S2 两个场景。
+- 不测：并发压测。
+- 明确例外：按店铺页面不新增入口。
+
+### 执行波次
+
+| 波次 | 场景 | 这一波结束能判断什么 | 前置 | 预计 |
+|---|---|---|---|---|
+| A 入口核对 | S1 | 按钮齐全 | 账号 | 1h |
+| B 单维度导出 | S2 | 范围正确 | 数据 | 2h |
+
+### 主要风险
+
+| 风险 | 影响 | 应对 | 关联 |
+|---|---|---|---|
+| 串店 | 结论不可用 | 两家店铺对账 | S2 |
+
+### 待确认（阻塞项）
+
+| # | 问题 | 阻塞场景 | 找谁确认 | 未确认时的处理 |
+|---|---|---|---|---|
+| 1 | 阈值未知 | S2 | 产品 | 只记录现象 |
+
+### 工作量建议
+
+| 环节 | 建议人时 | 依据 |
+|---|---|---|
+| 执行 | 3 | 两个场景 |
+| 合计 | 3 | 约半天 |
+
+### 执行前检查
+
+- [ ] 环境：test
+- [ ] 账号：导出权限
+
+## 执行卡
+
+### 波次 A 入口核对（1h · 判断按钮是否齐全）
+
+#### S1 导出入口（P1 · covered）
+
+| 项 | 内容 |
+|---|---|
+| 目标 | 入口齐全 |
+| 前置 | 销售报表 |
+| 数据 | 无 |
+| 步骤 | 1. 打开页面<br>2. 记录按钮文案 |
+| 通过标准 | 两个入口都在 |
+| 失败即缺陷 | 少一个入口 |
+| 待确认 | 无 |
+| 自动化 | 按钮断言 |
+
+### 波次 B 单维度导出（2h · 判断范围是否正确）
+
+#### S2 按维度导出（P1 · needs_confirmation）
+
+| 项 | 内容 |
+|---|---|
+| 目标 | 范围跟随条件 |
+| 前置 | 有数据 |
+| 数据 | 多维度值 |
+| 步骤 | 1. 设条件<br>2. 导出<br>3. 对账 |
+| 通过标准 | 不多不少 |
+| 失败即缺陷 | 含条件外数据 |
+| 待确认 | 字段口径 |
+| 自动化 | 文件对账 |
+
+## 需求与场景矩阵
+
+| 场景 ID | 需求 ID | 证据 ID | 覆盖维度 | 优先级 | 账号/权限 | 页面入口 | 页面对象 | 数据/状态 | 步骤（摘要） | 可观察预期（摘要） | 测试方式 | 覆盖状态 | 依据状态 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| S1 | R1 | E1 | 业务规则 | P1 | 查看 | 销售报表 | 按钮 | 页面正常 | 记录文案 | 两入口齐全 | UI 断言 | covered | E1 |
+| S2 | R1 | E1 | 业务对象 | P1 | 查看 | 销售报表 | 导出 | 多维度值 | 导出对账 | 范围正确 | 文件对账 | needs_confirmation | 字段待确认 |
+
+## 七维覆盖自查
+
+| 基础维度 | 状态 | 关联场景或不适用理由 |
+|---|---|---|
+| 业务规则 | covered | S1 |
+| 业务对象 | covered | S2 |
+| 正常场景 | covered | S1、S2 |
+| 异常场景 | needs_confirmation | 未给预期 |
+| 边界场景 | not_applicable | 无边界要求 |
+| 回滚场景 | not_applicable | 只读 |
+| 排除项 | covered | 按店铺页面 |
+
+## 排除项和未决问题
+
+| 项目 | 类型 | 原因与证据 | 影响 | 责任人 |
+|---|---|---|---|---|
+| 并发压测 | 排除 | 需求未要求 | 不在范围 | 产品 |
+
+## 回归范围
+
+1. 销售报表导出。
+2. 共享导出链路。
+
+## 修订记录
+
+| 修订 | 日期 | 变更点 | 原因 |
+|---|---|---|---|
+| 修订 02 | 2026-12-03 | 改为执行版 | 原版宽表 |
+"""
+
+
+SAMPLE_TASK = """## 任务内容（粘贴到 TAPD 描述）
+**负责人：**示例人员
+1. 测试销售报表的两个导出入口能否打开。
+2. 筛选一家店铺再导出，检查文件里有没有其他店铺的订单。
+
+**完成标准：**
+- 两个入口都能使用，导出结果只包含所选店铺的数据。
+## 已测试内容（执行中追加）
+示例记录
+## 字段填写（不粘进描述）
+工时
+"""
+
+
+def test_workbench_optional_brief_and_task(tmp_path):
+    source = tmp_path / "需求999999_测试计划.md"
+    task = tmp_path / "需求999999_TAPD任务.md"
+    out = tmp_path / "board.html"
+    assert parse_plan(SAMPLE_PLAN)["brief"] == []
+    brief = "### 举个例子\n选甲店。\n\n|店铺|是否导出|\n|---|---|\n|乙|否|\n"
+    source.write_text(SAMPLE_PLAN.replace("### 执行波次", brief + "### 执行波次"), encoding="utf-8")
+    task.write_text(SAMPLE_TASK, encoding="utf-8")
+    html = build(source, out, tapd_path=task).read_text(encoding="utf-8")
+    assert "选甲店" in html and "是否导出" in html and "两个入口都能使用" in html
+    assert "示例人员" not in html and "示例记录" not in html
+    with pytest.raises(PlanFormatError, match="已存在"):
+        build(source, out)
+    with pytest.raises(PlanFormatError, match="编号不一致"):
+        build(source, tmp_path / "other.html", tapd_path=tmp_path / "需求8888.md")
+    with pytest.raises(PlanFormatError, match="修订号不一致"):
+        build(source, tmp_path / "other.html", tapd_path=tmp_path / "需求999999_TAPD任务_修订02.md")
+    with pytest.raises(PlanFormatError, match="任务内容"):
+        task_description("## 字段填写\n负责人")
+
+
+def test_parse_plan_extracts_summary_and_stats():
+    plan = parse_plan(SAMPLE_PLAN)
+
+    assert plan["conclusion"] == "入口可测，字段口径缺失。"
+    assert plan["scope"]["test"] == "S1、S2 两个场景。"
+    assert plan["scope"]["notTest"] == "并发压测。"
+    assert plan["scope"]["exception"] == "按店铺页面不新增入口。"
+    assert plan["stats"]["scenes"] == 2
+    assert plan["stats"]["covered"] == 1
+    assert plan["stats"]["confirm"] == 1
+    assert plan["stats"]["waves"] == 2
+    assert plan["stats"]["pending"] == 1
+    assert plan["stats"]["hours"] == "3"
+    assert plan["revision"] == "修订 02"
+
+
+def test_dossier_uses_exact_id_and_preserves_history(tmp_path):
+    folder = tmp_path / "20261201"
+    folder.mkdir()
+    for name in ("需求12A_测试计划.md", "需求12A_测试计划_修订02.md", "需求123A_测试计划.md"):
+        (folder / name).write_text("历史", encoding="utf8")
+    assert dossier(tmp_path, "12")["最新计划"].endswith("修订02.md")
+    first = dossier(tmp_path, "12", "开发完成", "用户反馈，尚未部署")
+    assert len(first["关联文件"]) == 3
+    assert dossier(tmp_path, "12", "开发完成", "用户反馈，尚未部署") == first
+    assert len(dossier(tmp_path, "12", "test已部署", "用户确认部署")["阶段记录"]) == 2
+    with pytest.raises(PlanFormatError):
+        dossier(tmp_path, "../12")
+
+
+def test_revision_retains_titles_but_invalidates_changed_assertions(tmp_path):
+    old = tmp_path / "需求12A_测试计划.md"
+    new = tmp_path / "需求12A_测试计划_修订01.md"
+    old.write_text(SAMPLE_PLAN, encoding="utf8")
+    updated = SAMPLE_PLAN.replace("S1 导出入口", "S1 查看导出入口").replace("不多不少", "按订单号逐条比对")
+    new.write_text(updated, encoding="utf8")
+    output = build(new, tmp_path / "demo.html", previous=old)
+    assert '"需重测": ["S2"]' in output.read_text(encoding="utf8")
+    with pytest.raises(PlanFormatError):
+        build(new, tmp_path / "other.html", previous=tmp_path / "需求123A_测试计划.md")
+
+
+def test_parse_plan_extracts_cards_and_steps():
+    plan = parse_plan(SAMPLE_PLAN)
+    scene = plan["scenes"][0]
+
+    assert scene["id"] == "S1"
+    assert scene["title"] == "导出入口"
+    assert scene["priority"] == "P1"
+    assert scene["status"] == "covered"
+    assert scene["wave"] == "A"
+    assert scene["fields"]["步骤"] == ["打开页面", "记录按钮文案"]
+    assert scene["fields"]["通过标准"] == "两个入口都在"
+
+    assert [wave["key"] for wave in plan["waves"]] == ["A", "B"]
+    assert plan["waves"][1]["meta"] == "2h · 判断范围是否正确"
+
+
+def test_parse_plan_rejects_missing_sections():
+    with pytest.raises(PlanFormatError, match="执行卡"):
+        parse_plan("# 只有标题的测试计划\n")
+
+
+def test_parse_plan_rejects_card_without_table():
+    head, rest = SAMPLE_PLAN.split("#### S1", 1)
+    _, tail = rest.split("### 波次 B", 1)
+    broken = head + "#### S1 无表格场景（P1 · covered）\n\n### 波次 B" + tail
+
+    with pytest.raises(PlanFormatError, match="执行卡"):
+        parse_plan(broken)
+
+
+def test_render_html_injects_payload_without_placeholder():
+    plan = parse_plan(SAMPLE_PLAN)
+    html = render_html(plan, "<html><script>var PLAN = __PLAN_DATA__;</script></html>")
+
+    assert "__PLAN_DATA__" not in html
+    assert '"S1"' in html
+    assert "导出入口" in html
+
+
+def test_render_html_escapes_closing_script_tag():
+    plan = parse_plan(SAMPLE_PLAN)
+    plan["conclusion"] = "</script><b>注入</b>"
+    html = render_html(plan, "<script>var PLAN = __PLAN_DATA__;</script>")
+
+    assert "</script><b>" not in html
+    assert "<\\/script>" in html
+
+
+def test_render_html_requires_placeholder():
+    with pytest.raises(PlanFormatError, match="__PLAN_DATA__"):
+        render_html({"title": "x"}, "<html></html>")
+
+
+def test_signature_tracks_rule_not_automation():
+    from tools.plan_to_html import scenario_signature
+
+    def signature(**fields):
+        return scenario_signature({"status": "可执行", "fields": fields})
+
+    assert signature(规则编号="R1") == signature(业务规则="R1")
+    assert signature(规则编号="R1") != signature(规则编号="R2")
+    assert signature(规则编号="R1") == signature(规则编号="R1", 自动化候选="文件对账")
+
+
+def test_history_recovery_and_defect_scope(tmp_path):
+    root = tmp_path / "workspace"
+    folder = root / "20261214"
+    folder.mkdir(parents=True)
+    plan = folder / "需求12订单_测试计划.md"
+    plan.write_text(SAMPLE_PLAN, encoding="utf8")
+    reports = tmp_path / ".runtime/reports"
+    reports.mkdir(parents=True)
+    name = "requirement_12_sample.json"
+    (reports / name).write_text("{}")
+    (reports / "requirement_123_sample.json").touch()
+
+    def record(day, sid, state, bug="", env="test"):
+        row = dict(场景=sid, 结果=state, 方式="自动化", 摘要="模拟", 依据=[name], 缺陷=bug)
+        batch = dict(需求="12", 时间=f"2026-12-{day} 09:00:00", 环境=env, 轮次="模拟", 明细=[row])
+        return dossier(root, "12", batch=batch)["测试档案"]
+
+    record(10, "S1", "通过")
+    record(11, "S2", "失败", "BUG1")
+    record(11, "S2", "失败", "BUG1")
+    with pytest.raises(PlanFormatError):
+        record(12, "S2", "通过", "BUG1", "uat")
+    result = record(12, "S2", "通过", "BUG1")
+    assert result["未关闭"] == 0 and len(result["历史"]) == 3
+    assert result["累计"]["test"]["待核"] == ["S2"]
+    record(13, "S2", "通过")
+    result = record(14, "S2", "通过", env="uat")
+    assert not result["累计"]["test"]["待核"]
+    assert not result["累计"]["uat"]["待核"]
+    assert not result["新增或变更报告"]
+    plan.write_text(SAMPLE_PLAN.replace("不多不少", "数量一致"), encoding="utf8")
+    (reports / name).write_text("changed")
+    result = dossier(root, "12")["测试档案"]
+    assert result["新增或变更报告"] == [name]
+    for env in ("test", "uat"):
+        assert result["累计"][env]["待核"] == ["S2"]
+    with pytest.raises(PlanFormatError):
+        record(15, "S999", "通过")
+
+
+def test_delivery_archive_excludes_raw_fields():
+    from tools.report_generator import delivery_batch, PROJECT_ROOT
+
+    row = dict(状态="缺陷", 缺陷编号="B1", 方式="自动化", 归档摘要="脱敏", 观察="原始明细")
+    data = dict(需求="12", 环境="TEST", 时间="2026-12-14 10:00:00", 轮次="首轮", 结果={"S1": row})
+    result = delivery_batch(data, PROJECT_ROOT / ".runtime/reports/requirement_12_demo.json")
+    assert result["明细"][0]["结果"] == "失败" and "原始明细" not in str(result)
+
+
+def test_delivery_archive_then_restore_offline(tmp_path, monkeypatch):
+    import json
+    import sys
+    from tools import report_generator as report
+
+    folder = tmp_path / "workspace/20261214"
+    folder.mkdir(parents=True)
+    (folder / "需求12_测试计划.md").write_text(SAMPLE_PLAN, encoding="utf8")
+    path = tmp_path / ".runtime/reports/requirement_12_run.json"
+    path.parent.mkdir(parents=True)
+    data = dict(
+        需求="12",
+        环境="TEST",
+        时间="2026-12-14 10:00:00",
+        轮次="首轮",
+        角色="模拟",
+        范围="入口",
+        周期与样本="模拟",
+        验收建议="有条件通过",
+        风险="尚有未测",
+        用户待办="无",
+        数据变更与清理="只读",
+        计划={"S1": "关键"},
+        结果={
+            "S1": dict(
+                状态="通过",
+                方式="自动化",
+                观察="敏感原文",
+                证据="本地",
+                预期结果="两个入口",
+                预期依据="模拟需求",
+                归档摘要="两个入口均可见",
+            )
+        },
+    )
+    path.write_text(json.dumps(data), encoding="utf8")
+    monkeypatch.setattr(report, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["report_generator", "--check-delivery", str(path), "--archive"])
+    assert report.main() == 0
+    result = dossier(tmp_path / "workspace", "12")["测试档案"]
+    assert result["累计"]["test"]["已通过"] == ["S1"]
+    assert "敏感原文" not in str(result)
+    assert result["累计"]["uat"]["通过"] == 0
+    assert result["新增或变更报告"] == []

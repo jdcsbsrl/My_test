@@ -1,0 +1,591 @@
+# -*- coding: utf-8 -*-
+"""把执行版测试计划 Markdown 渲染成单文件 HTML 看板。
+
+只做展示转换：不修改计划内容，不替代 `AuditAgent.audit_test_plan()`。
+输入必须是 `.agents/skills/erp-requirement-test-plan/references/test-plan-template.md`
+描述的结构；结构缺失时直接报错，不猜测补全。
+
+用法：
+    python tools/plan_to_html.py --plan workspace/20261203/需求X_测试计划.md \
+        --out workspace/20261203/需求X_测试执行看板.html
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+STAGES = (
+    "需求分析",
+    "开发中",
+    "开发完成",
+    "test已部署",
+    "test测试中",
+    "test通过",
+    "UAT已部署",
+    "UAT复测中",
+    "UAT通过",
+    "已发布",
+)
+DEFAULT_TEMPLATE = (
+    PROJECT_ROOT / ".agents" / "skills" / "erp-requirement-test-plan" / "references" / "plan-dashboard.html"
+)
+
+SECTION_RE = re.compile(r"^##\s+(.+?)\s*$")
+SUBSECTION_RE = re.compile(r"^###\s+(.+?)\s*$")
+CARD_RE = re.compile(r"^####\s+(.+?)\s*$")
+TABLE_SEP_RE = re.compile(r":?-{3,}:?")
+CARD_TITLE_RE = re.compile(r"^(S\d+)\s+(.*?)(?:（(.+?)）)?\s*$")
+SCENE_ID_IN_WAVE_RE = re.compile(r"S\d+")
+
+REQUIRED_SECTIONS = ("摘要", "执行卡", "需求与场景矩阵")
+
+
+class PlanFormatError(ValueError):
+    """计划 Markdown 不符合执行版模板时抛出。"""
+
+
+def personal_records(root: Path) -> dict:
+    """只读用户明确归档的个人备份，不扫描下载目录或浏览器。"""
+    path = root.parent / "data/private/portfolio.json"
+    if not path.is_file():
+        return {"events": [], "results": {}}
+    if not path.resolve().is_relative_to((root.parent / "data/private").resolve()):
+        raise PlanFormatError("个人记录路径越界")
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if (
+        not isinstance(data, dict)
+        or data.get("portfolio") != 1
+        or not isinstance(data.get("events"), list)
+        or not isinstance(data.get("results"), dict)
+    ):
+        raise PlanFormatError("个人记录版本或格式错误")
+    for event in data["events"]:
+        if not isinstance(event, dict) or not isinstance(event.get("values"), list):
+            raise PlanFormatError("无效个人记录")
+    return data
+
+
+def dossier(
+    root: Path, number: str, stage: str = "", note: str = "", *, personal: bool = True, batch: dict | None = None
+) -> dict:
+    """按需求精确查找交付物与阶段记录。事件只追加，不改历史计划。"""
+    if not re.fullmatch(r"[0-9]+", number):
+        raise PlanFormatError("请输入数字需求 ID")
+    prefix = f"需求{number}"
+    files = [
+        p
+        for p in root.glob(f"????????/{prefix}*")
+        if re.fullmatch(r"\d{8}", p.parent.name)
+        and p.is_file()
+        and re.match(prefix + r"(?!\d)", p.name)
+        and p.resolve().is_relative_to(root.resolve())
+    ]
+
+    def order(path: Path) -> tuple:
+        rev = re.search(r"_修订(\d+)$", path.stem)
+        return path.parent.name, int(rev.group(1)) if rev else 0, path.name
+
+    files.sort(key=order)
+    events = [p for p in files if p.name.startswith(prefix + "_阶段记录_") and p.suffix == ".md"]
+    history = [p.read_text(encoding="utf-8").strip() for p in events]
+    if stage or note:
+        if stage not in STAGES or not note.strip():
+            raise PlanFormatError("记录阶段需要 --stage 和 --note，注明依据、影响和下一步")
+        event = f"## {stage}\n\n{note.strip()}"
+        if not history or history[-1] != event:
+            now = datetime.now(timezone(timedelta(hours=8)))
+            path = root / now.strftime("%Y%m%d") / f"{prefix}_阶段记录_{now:%H%M%S%f}.md"
+            if not path.resolve().is_relative_to(root.resolve()):
+                raise PlanFormatError("阶段记录路径越界")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("x", encoding="utf-8") as out:
+                out.write(event + "\n")
+            history.append(event)
+            files.append(path)
+    plans = [p for p in files if re.search(r"_测试计划(?:_修订\d+)?\.md$", p.name)]
+    result = {
+        "需求": number,
+        "最新计划": str(plans[-1]) if plans else None,
+        "阶段记录": history,
+        "关联文件": [str(p) for p in files],
+    }
+    if plans:
+        if __package__:
+            from .requirement_history import restore
+        else:
+            from requirement_history import restore
+        try:
+            scenes = parse_plan(plans[-1].read_text(encoding="utf-8-sig"))["scenes"]
+            result["测试档案"] = restore(root, number, files, scenes, batch)
+            if "累计" in result["测试档案"]:
+                result["测试档案"]["计划"] = plans[-1].name
+        except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
+            if batch is not None:
+                raise PlanFormatError(f"归档失败：{exc}") from exc
+            result["测试档案"] = {"状态": f"档案或计划需核查，不能判通过：{exc}"}
+    elif batch is not None:
+        raise PlanFormatError("请先归档对应需求测试计划")
+    if personal:
+        data = personal_records(root)
+        result["个人记录"] = [e for e in data["events"] if e.get("id") == number]
+        result["双环境快照"] = data["results"].get(number)
+    return result
+
+
+def scenario_signature(scene: dict) -> str:
+    """稳定 ID 之外再核对操作、条件及判定。排版、展示顺序不影响继承。"""
+    fields = dict(scene["fields"])
+    if fields.get("规则编号"):
+        fields["业务规则"] = [fields["规则编号"], fields["业务规则"]] if fields.get("业务规则") else fields["规则编号"]
+    keys = ("目标", "前置", "数据", "步骤", "通过标准", "失败即缺陷", "待确认", "业务规则", "影响版本")
+    values = [scene["status"], *(fields.get(k, "") for k in keys)]
+    values.extend((k, fields[k]) for k in ("实际入口", "数据准备") if fields.get(k))
+    return hashlib.sha256(json.dumps(values, ensure_ascii=False).encode()).hexdigest()
+
+
+# --------------------------------------------------------------------------
+# Markdown 基础解析
+# --------------------------------------------------------------------------
+def _split_row(line: str) -> list[str]:
+    text = line.strip()
+    if text.startswith("|"):
+        text = text[1:]
+    if text.endswith("|"):
+        text = text[:-1]
+    return [cell.strip() for cell in text.split("|")]
+
+
+def _visible_lines(markdown: str) -> list[str]:
+    """去掉围栏代码块，避免把示例表格当成真实表格。"""
+    lines: list[str] = []
+    fence: str | None = None
+    for line in markdown.splitlines():
+        stripped = line.lstrip()
+        if fence is None:
+            if stripped.startswith("```") or stripped.startswith("~~~"):
+                fence = stripped[:3]
+                lines.append("")
+                continue
+            lines.append(line)
+        else:
+            if stripped.startswith(fence):
+                fence = None
+            lines.append("")
+    return lines
+
+
+def _split_sections(lines: list[str]) -> dict[str, list[str]]:
+    sections: dict[str, list[str]] = {}
+    current: str | None = None
+    for line in lines:
+        match = SECTION_RE.match(line)
+        if match:
+            current = match.group(1)
+            sections[current] = []
+            continue
+        if current is not None:
+            sections[current].append(line)
+    return sections
+
+
+def _split_subsections(lines: list[str]) -> dict[str, list[str]]:
+    result: dict[str, list[str]] = {}
+    current: str | None = None
+    for line in lines:
+        match = SUBSECTION_RE.match(line)
+        if match:
+            current = match.group(1)
+            result[current] = []
+            continue
+        if current is not None:
+            result[current].append(line)
+    return result
+
+
+def _parse_tables(lines: list[str]) -> list[dict[str, Any]]:
+    tables: list[dict[str, Any]] = []
+    index = 0
+    while index + 1 < len(lines):
+        header_line = lines[index].strip()
+        separator_line = lines[index + 1].strip()
+        if not header_line.startswith("|") or not separator_line.startswith("|"):
+            index += 1
+            continue
+        headers = _split_row(header_line)
+        separators = _split_row(separator_line)
+        if len(headers) != len(separators) or not all(TABLE_SEP_RE.fullmatch(cell) for cell in separators):
+            index += 1
+            continue
+        rows: list[list[str]] = []
+        index += 2
+        while index < len(lines) and lines[index].strip().startswith("|"):
+            rows.append(_split_row(lines[index]))
+            index += 1
+        tables.append({"headers": headers, "rows": rows})
+    return tables
+
+
+def _parse_bullets(lines: list[str]) -> list[str]:
+    bullets = []
+    for line in lines:
+        match = re.match(r"^\s*[-*]\s+(?:\[[ xX]\]\s*)?(.+?)\s*$", line)
+        if match:
+            bullets.append(match.group(1).strip())
+    return bullets
+
+
+def _parse_ordered(lines: list[str]) -> list[str]:
+    items = []
+    for line in lines:
+        match = re.match(r"^\s*\d+[.、]\s+(.+?)\s*$", line)
+        if match:
+            items.append(match.group(1).strip())
+    return items
+
+
+def _first_table(lines: list[str], where: str) -> dict[str, Any]:
+    tables = _parse_tables(lines)
+    if not tables:
+        raise PlanFormatError(f"{where} 缺少表格")
+    return tables[0]
+
+
+def _table_payload(table: dict[str, Any]) -> dict[str, Any]:
+    return {"headers": table["headers"], "rows": table["rows"]}
+
+
+# --------------------------------------------------------------------------
+# 计划结构解析
+# --------------------------------------------------------------------------
+def _split_steps(value: str) -> list[str]:
+    parts = re.split(r"<br\s*/?>", value, flags=re.IGNORECASE)
+    steps = []
+    for part in parts:
+        cleaned = re.sub(r"^\s*\d+[.、)]\s*", "", part.strip())
+        if cleaned:
+            steps.append(cleaned)
+    return steps
+
+
+def _parse_card_heading(heading: str) -> dict[str, str]:
+    match = CARD_TITLE_RE.match(heading)
+    if not match:
+        return {"id": "", "title": heading, "priority": "", "status": ""}
+    scene_id, title, suffix = match.group(1), match.group(2).strip(), match.group(3) or ""
+    priority, _, status = (part.strip() for part in suffix.partition("·"))
+    return {"id": scene_id, "title": title, "priority": priority, "status": status}
+
+
+def _parse_scene(card_lines: list[str], wave_key: str) -> dict[str, Any]:
+    heading = ""
+    body: list[str] = []
+    for line in card_lines:
+        match = CARD_RE.match(line)
+        if match:
+            heading = match.group(1)
+            continue
+        body.append(line)
+
+    scene = _parse_card_heading(heading)
+    scene["wave"] = wave_key
+    table = _first_table(body, f"场景 {scene['id'] or heading} 的执行卡")
+    fields: dict[str, Any] = {}
+    for row in table["rows"]:
+        key = row[0].strip()
+        value = "|".join(row[1:]).strip()
+        if not key:
+            continue
+        if key == "步骤":
+            fields["步骤"] = _split_steps(value)
+        else:
+            fields[key] = value
+    scene["fields"] = fields
+    scene["automation"] = fields.get("自动化候选") or fields.get("自动化") or fields.get("测试方式", "")
+    return scene
+
+
+def _parse_waves(lines: list[str]) -> list[dict[str, Any]]:
+    waves: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    buffer: list[str] = []
+    card_buffer: list[str] | None = None
+
+    def flush_card() -> None:
+        nonlocal card_buffer
+        if card_buffer is not None and current is not None:
+            current["scene_lines"].append(card_buffer)
+            card_buffer = None
+
+    for line in lines:
+        if SUBSECTION_RE.match(line):
+            flush_card()
+            title = SUBSECTION_RE.match(line).group(1)
+            current = {"title": title, "key": "", "meta": "", "scene_lines": []}
+            waves.append(current)
+            buffer = []
+            continue
+        if CARD_RE.match(line):
+            flush_card()
+            card_buffer = [line]
+            continue
+        if card_buffer is not None:
+            card_buffer.append(line)
+        elif current is not None:
+            buffer.append(line)
+
+    flush_card()
+
+    parsed: list[dict[str, Any]] = []
+    for wave in waves:
+        title = wave["title"]
+        match = re.match(r"^波次\s*([A-Za-z0-9]+)\s*(.*)$", title)
+        key = match.group(1) if match else ""
+        rest = match.group(2).strip(" ·") if match else title
+        meta = ""
+        meta_match = re.search(r"[（(]([^）)]*)[)）]\s*$", rest)
+        if meta_match:
+            meta = meta_match.group(1)
+            rest = rest[: meta_match.start()].strip()
+        scenes = [_parse_scene(card, key) for card in wave["scene_lines"]]
+        parsed.append({"key": key, "title": rest or title, "meta": meta, "scenes": scenes})
+    return [wave for wave in parsed if wave["scenes"]]
+
+
+def parse_plan(markdown: str) -> dict[str, Any]:
+    """解析执行版测试计划 Markdown，返回看板数据。"""
+    lines = _visible_lines(markdown)
+    sections = _split_sections(lines)
+
+    missing = [name for name in REQUIRED_SECTIONS if name not in sections]
+    if missing:
+        raise PlanFormatError(f"计划缺少章节：{'、'.join(missing)}")
+
+    summary_subs = _split_subsections(sections["摘要"])
+    conclusion = " ".join(line.strip() for line in summary_subs.get("一句话结论", []) if line.strip())
+
+    scope = {"test": "", "notTest": "", "exception": ""}
+    for bullet in _parse_bullets(summary_subs.get("测什么 / 不测什么", [])):
+        if bullet.startswith("测："):
+            scope["test"] = bullet[2:].strip()
+        elif bullet.startswith("不测："):
+            scope["notTest"] = bullet[3:].strip()
+        elif bullet.startswith("明确例外："):
+            scope["exception"] = bullet[5:].strip()
+
+    wave_table = _table_payload(_first_table(summary_subs.get("执行波次", []), "摘要/执行波次"))
+    risk_table = _table_payload(_first_table(summary_subs.get("主要风险", []), "摘要/主要风险"))
+    pending_table = _table_payload(_first_table(summary_subs.get("待确认（阻塞项）", []), "摘要/待确认"))
+    effort_table = _table_payload(_first_table(summary_subs.get("工作量建议", []), "摘要/工作量建议"))
+    precheck = _parse_bullets(summary_subs.get("执行前检查", []))
+
+    total_hours = ""
+    for row in effort_table["rows"]:
+        if row and ("合计" in row[0] or "总计" in row[0]):
+            digits = re.findall(r"\d+(?:\.\d+)?", " ".join(row[1:]))
+            total_hours = digits[0] if digits else ""
+            break
+
+    waves = _parse_waves(sections["执行卡"])
+    scenes = [scene for wave in waves for scene in wave["scenes"]]
+    if any(not scene["id"] for scene in scenes):
+        raise PlanFormatError("执行卡缺少稳定场景编号 S数字")
+    for scene in scenes:
+        scene["signature"] = scenario_signature(scene)
+    if len({scene["id"] for scene in scenes}) != len(scenes):
+        raise PlanFormatError("执行卡编号重复，无法分别保存个人记录")
+    brief = []
+    for heading in ("改了什么", "举个例子", "先怎么测", "需求评审"):
+        body = summary_subs.get(heading, [])
+        text = "\n".join(line.strip() for line in body if line.strip() and not line.strip().startswith("|"))
+        tables = _parse_tables(body)
+        if text or tables:
+            brief.append({"heading": heading, "text": text, "tables": tables})
+    covered = sum(1 for scene in scenes if scene["status"] == "covered")
+    confirm = sum(1 for scene in scenes if scene["status"] == "needs_confirmation")
+
+    matrix = _table_payload(_first_table(sections["需求与场景矩阵"], "需求与场景矩阵"))
+    seven = _table_payload(_first_table(_split_sections(lines).get("七维覆盖自查", []), "七维覆盖自查"))
+    exclusions_lines = _split_sections(lines).get("排除项和未决问题", [])
+    exclusions = _table_payload(_first_table(exclusions_lines, "排除项和未决问题"))
+    regression = _parse_ordered(_split_sections(lines).get("回归范围", []))
+    revisions_lines = _split_sections(lines).get("修订记录", [])
+    revisions = _parse_tables(revisions_lines)
+    revisions = _table_payload(revisions[0]) if revisions else {"headers": [], "rows": []}
+
+    title_match = re.search(r"^#\s+(.+)$", markdown, re.MULTILINE)
+    title = title_match.group(1).strip() if title_match else "测试计划"
+    revision = ""
+    revision_match = re.search(r"[（(](修订\s*\d+)[)）]", title)
+    if revision_match:
+        revision = revision_match.group(1)
+
+    return {
+        "title": title,
+        "revision": revision,
+        "sourceName": "",
+        "conclusion": conclusion,
+        "stage": " ".join(summary_subs.get("当前阶段", [])).strip() or "待核实",
+        "brief": brief,
+        "scope": scope,
+        "precheck": precheck,
+        "waves": waves,
+        "scenes": scenes,
+        "waveTable": wave_table,
+        "risks": risk_table,
+        "pending": pending_table,
+        "effort": effort_table,
+        "matrix": matrix,
+        "seven": seven,
+        "exclusions": exclusions,
+        "regression": regression,
+        "revisions": revisions,
+        "stats": {
+            "scenes": len(scenes),
+            "covered": covered,
+            "confirm": confirm,
+            "waves": len(waves),
+            "pending": len(pending_table["rows"]),
+            "hours": total_hours,
+        },
+    }
+
+
+# --------------------------------------------------------------------------
+# 渲染
+# --------------------------------------------------------------------------
+def render_html(plan: dict[str, Any], template: str) -> str:
+    """把计划数据注入看板模板。"""
+    if "__PLAN_DATA__" not in template:
+        raise PlanFormatError("看板模板缺少 __PLAN_DATA__ 占位符")
+    payload = json.dumps(plan, ensure_ascii=False)
+    payload = payload.replace("</", "<\\/")
+    return template.replace("__PLAN_DATA__", payload)
+
+
+def task_description(markdown: str) -> str:
+    """只摘取任务正文，排除负责人、排期、执行记录及字段表。"""
+    sections = _split_sections(_visible_lines(markdown))
+    body = next((lines for title, lines in sections.items() if title.startswith("任务内容")), [])
+    lines = []
+    for line in body:
+        text = line.strip().replace("**", "")
+        if re.match(r"^(关联需求|负责人|处理人|预估工时|任务状态)\s*[:：]", text):
+            continue
+        lines.append(text)
+    description = "\n".join(lines).strip()
+    if not description:
+        raise PlanFormatError("未找到 TAPD 任务内容，请检查任务稿标题")
+    return description
+
+
+def build(
+    plan_path: Path,
+    out_path: Path,
+    template_path: Path = DEFAULT_TEMPLATE,
+    tapd_path: Path | None = None,
+    previous: Path | None = None,
+) -> Path:
+    source_path = plan_path.resolve()
+    destination_path = out_path.resolve()
+    if source_path == destination_path:
+        raise PlanFormatError("计划文件与看板输出文件不能是同一路径")
+    if out_path.exists() or out_path.is_symlink():
+        raise PlanFormatError(f"看板输出文件已存在，未覆盖：{out_path}；请使用新的修订文件名")
+
+    markdown = plan_path.read_text(encoding="utf-8")
+    plan = parse_plan(markdown)
+    plan["sourceName"] = plan_path.name
+    id_match = re.search(r"需求(\d+)", plan_path.name)
+    plan["requirementId"] = id_match.group(1) if id_match else plan_path.stem
+    plan["edition"] = hashlib.sha256(markdown.encode()).hexdigest()
+    if previous:
+        if not id_match or not re.match(r"需求" + id_match.group(1) + r"(?!\d)", previous.name):
+            raise PlanFormatError("上版计划与当前需求编号不一致")
+        old = parse_plan(previous.read_text(encoding="utf-8"))
+        before = {s["id"]: s["signature"] for s in old["scenes"]}
+        after = {s["id"]: s["signature"] for s in plan["scenes"]}
+        plan["previousEdition"] = hashlib.sha256(previous.read_text(encoding="utf-8").encode()).hexdigest()
+        previous_auto = {s["id"]: s["automation"] for s in old["scenes"]}
+        plan["changes"] = {
+            "自动化复核": [
+                s["id"] for s in plan["scenes"] if s["id"] in before and s["automation"] != previous_auto[s["id"]]
+            ],
+            "新增": [k for k in after if k not in before],
+            "需重测": [k for k in after if k in before and before[k] != after[k]],
+            "移出范围": [k for k in before if k not in after],
+        }
+    if tapd_path:
+        task_id = re.search(r"需求(\d+)", tapd_path.name)
+        if task_id and id_match and task_id.group(1) != id_match.group(1):
+            raise PlanFormatError("计划与 TAPD 任务需求编号不一致")
+
+        def revision(path: Path) -> int:
+            match = re.search(r"_修订(\d+)$", path.stem)
+            return int(match.group(1)) if match else 0
+
+        if revision(plan_path) != revision(tapd_path):
+            raise PlanFormatError("计划与 TAPD 任务修订号不一致")
+        plan["task"] = task_description(tapd_path.read_text(encoding="utf-8-sig"))
+    html = render_html(plan, template_path.read_text(encoding="utf-8"))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("x", encoding="utf-8") as output:
+        output.write(html)
+    return out_path
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="把执行版测试计划 Markdown 渲染成 HTML 看板")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--plan", type=Path, help="计划 Markdown 路径")
+    mode.add_argument("--resume", help="按需求 ID 恢复项目档案")
+    parser.add_argument("--record", type=Path, help="随 --resume 追加脱敏测试轮次 JSON")
+    parser.add_argument("--summary", action="store_true", help="仅显示最近一轮、累计缺口和发布建议")
+    parser.add_argument("--stage", choices=STAGES)
+    parser.add_argument("--note", help="有依据的阶段变化及遗留风险")
+    parser.add_argument("--previous", type=Path, help="上版计划，用于差异分析和记录继承")
+    parser.add_argument("--out", type=Path, help="输出 HTML 路径")
+    parser.add_argument("--template", type=Path, default=DEFAULT_TEMPLATE, help="看板模板路径")
+    parser.add_argument("--tapd", type=Path, help="同版 TAPD 任务稿，仅提取任务内容及完成标准")
+    args = parser.parse_args(argv)
+
+    try:
+        if args.resume:
+            batch = None
+            if args.record:
+                if (
+                    args.stage
+                    or args.note
+                    or not args.record.resolve().is_relative_to((PROJECT_ROOT / ".runtime").resolve())
+                ):
+                    parser.error("--record 只接收 .runtime 内的脱敏轮次，不能同时写阶段")
+                batch = json.loads(args.record.read_text(encoding="utf-8-sig"))
+                if not isinstance(batch, dict):
+                    parser.error("轮次必须为对象")
+            result = dossier(PROJECT_ROOT / "workspace", args.resume, args.stage or "", args.note or "", batch=batch)
+            if args.summary:
+                result = result.get("测试档案", {"状态": "没有计划，无法判定"})
+                result.pop("历史", None)
+                for item in result.get("累计", {}).values():
+                    item.pop("场景", None)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        if not args.out or args.stage or args.note or args.record or args.summary:
+            parser.error("生成看板需 --out；阶段记录请用 --resume")
+        out = build(args.plan, args.out, args.template, args.tapd, args.previous)
+    except (OSError, ValueError) as exc:
+        print(f"[plan_to_html] 失败：{exc}", file=sys.stderr)
+        return 2
+    print(f"[plan_to_html] 已生成：{out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
