@@ -11,18 +11,17 @@ from ...utils.template_builder import ALL_FIELDS, FIXED_CASE_CREATOR
 class TestCaseAuditor:
     """测试用例审核器"""
 
-    MIN_PRECONDITION_COUNT = 2
-    MIN_STEP_COUNT = 3
-    MIN_EXPECTED_COUNT = 2
+    MIN_STEP_COUNT = 1
+    MIN_EXPECTED_COUNT = 1
     _POINT_PATTERN = re.compile(r"^\s*(?:\d+[\.、)]|[-*•])\s*.+")
     _ACTION_PATTERN = re.compile(
         r"(点击|双击|选择|输入|填写|勾选|清空|打开|进入|切换|提交|保存|删除|查询|搜索|上传|下载|展开|收起|确认|取消|登录|退出|拖动|悬停)"
     )
     _OBJECT_PATTERN = re.compile(
-        r"(页面|页|按钮|输入框|文本框|下拉框|选择框|复选框|单选框|表格|列表|弹窗|菜单|导航|标签|字段|列|链接|图标|区域|模块|订单|商品|客户|库存)"
+        r"(页面|页|按钮|输入框|文本框|下拉框|选择框|复选框|单选框|表格|列表|弹窗|菜单|导航|标签|字段|列|链接|图标|区域|模块|查询|重置|订单|商品|客户|库存)"
     )
     _VAGUE_PATTERN = re.compile(
-        r"^(?:执行(?:相关|对应)?操作|进入相关页面|检查结果|操作成功|操作执行成功|验证操作结果|进入相关功能页面|符合预期|页面正常|系统正常|数据正确|验证成功)[。；;！! ]*$"
+        r"^(?:执行(?:相关|对应)?操作|进入相关页面|检查结果|操作成功|操作执行成功|验证操作结果|进入相关功能页面|符合预期|页面正常|系统正常|数据正确|验证成功|进入页面|已登录|成功|失败)[。；;！! ]*$"
     )
 
     # 标准测试用例字段（15字段）
@@ -169,6 +168,24 @@ class TestCaseAuditor:
                     "无法计算最终质量评分，禁止绕过评分门禁通过审核",
                     case_location,
                 )
+
+        design = (context or {}).get("case_design", {})
+        for message in design.get("gaps", []):
+            self._business_error(result, "REQ_DESIGN_GAP", message, "需求级覆盖")
+        for message in design.get("review", []):
+            result.add_warning("REQ_DESIGN_REVIEW", message, "需求级覆盖")
+        seen = {}
+        for index, case in enumerate(test_cases, 1):
+            if not isinstance(case, dict):
+                continue
+            signature = self._flow_signature(case)
+            if signature in seen:
+                result.add_warning(
+                    "TC_DUPLICATE_FLOW",
+                    f"与第{seen[signature]}条条件、操作和结果相同，请合并或说明差异",
+                    f"第{index}条用例",
+                )
+            seen[signature] = index
 
         # 需求级审核必须在单条用例审核完成后执行；覆盖元数据只存在运行时上下文，
         # 不改变生成器核心和正式15列表头。
@@ -360,6 +377,19 @@ class TestCaseAuditor:
                         )
 
     @classmethod
+    def _flow_signature(cls, case: dict) -> tuple:
+        """仅用于复核提醒，保留数据值、状态和否定词，不自动删除。"""
+
+        def normalize(point: str) -> str:
+            point = re.sub(r'[“”"‘’]', "", point).rstrip("。；;")
+            return point.replace("单击", "点击").replace("填写", "输入").replace("展现", "显示")
+
+        return tuple(
+            tuple(normalize(point) for point in cls._split_points(case.get(field)))
+            for field in ("用例目录", "前置条件", "用例步骤", "预期结果")
+        )
+
+    @classmethod
     def _split_points(cls, value: object) -> list[str]:
         """将换行/编号/项目符号内容解析为独立条目。"""
         if not isinstance(value, str):
@@ -382,18 +412,6 @@ class TestCaseAuditor:
         preconditions = self._split_points(case.get("前置条件", ""))
         steps = self._split_points(case.get("用例步骤", ""))
         expected = self._split_points(case.get("预期结果", ""))
-
-        if not preconditions:
-            self._business_error(
-                result, "TC_PRECONDITIONS_REQUIRED", "前置条件必须分点描述，且至少包含2条可验证条件", case_location
-            )
-        elif len(preconditions) < self.MIN_PRECONDITION_COUNT:
-            self._business_error(
-                result,
-                "TC_PRECONDITIONS_MIN_COUNT",
-                f"前置条件至少需要{self.MIN_PRECONDITION_COUNT}条，当前为{len(preconditions)}条",
-                case_location,
-            )
 
         if len(steps) < self.MIN_STEP_COUNT:
             self._business_error(
@@ -443,7 +461,7 @@ class TestCaseAuditor:
             if (
                 action
                 and action.group(0) in {"输入", "填写", "选择", "搜索", "查询", "上传"}
-                and not re.search(r"[：:]|['\"]|“[^”]+”|\b\d+\b|\S+数据|测试", step)
+                and not re.search(r"[：:]|['\"]|“[^”]+”|\d+|\S+数据|测试", step)
             ):
                 self._business_error(
                     result,
@@ -454,7 +472,7 @@ class TestCaseAuditor:
 
         for expected_number, expectation in enumerate(expected, start=1):
             if not re.search(
-                r"(打开|显示|提示|生成|保存|更新|变为|状态|数量|金额|订单号|记录|可见|不可见|成功|失败|阻止|禁止|校验|一致)",
+                r"(打开|显示|提示|生成|保存|更新|变为|状态|数量|金额|订单号|记录|可见|不可见|成功|失败|阻止|禁止|校验|一致|清空|返回|为空|包含|排除|禁用|隐藏|拒绝|保留)",
                 expectation,
             ):
                 self._business_error(
@@ -464,18 +482,9 @@ class TestCaseAuditor:
                     case_location,
                 )
 
-        precondition_text = " ".join(preconditions)
-        step_text = " ".join(steps)
-        if preconditions and steps:
-            referenced_terms = set(re.findall(r"[“\"]([^”\"]+)[”\"]", step_text))
-            missing_terms = [term for term in referenced_terms if term not in precondition_text and len(term) >= 2]
-            if missing_terms:
-                self._business_error(
-                    result,
-                    "TC_PRECONDITION_STEP_INCONSISTENT",
-                    f"步骤引用的业务数据/对象未在前置条件中说明：{', '.join(missing_terms)}",
-                    case_location,
-                )
+        for label, points in (("前置条件", preconditions), ("步骤", steps), ("预期", expected)):
+            if len(set(points)) < len(points):
+                result.add_warning("TC_REDUNDANT_POINT", f"{label}存在重复内容，请核对是否必要", case_location)
 
     def _check_required_fields(self, case: dict, case_location: str, result: AuditResult):
         """检查必需字段完整性

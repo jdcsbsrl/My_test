@@ -1,0 +1,128 @@
+from unittest.mock import Mock
+
+import pytest
+from openpyxl import load_workbook
+
+from modules.trae_test.orchestrator.audit_gateway import AuditGateway
+from modules.trae_test.orchestrator.auditors.test_case_auditor import TestCaseAuditor as Auditor
+from modules.trae_test.orchestrator.audit_rules import RuleManager
+from modules.trae_test.utils import dir_validator
+from modules.trae_test.utils.case_design import design_scenarios, trace_design
+from modules.trae_test.utils.case_generation_service import CaseGenerationService
+from modules.trae_test.utils.excel_generator import ExcelGenerator
+from modules.trae_test.utils.template_builder import ALL_FIELDS
+from modules.trae_test.utils.test_case_strategy import TestCaseScoreEngine as ScoreEngine
+
+pytestmark = pytest.mark.unit
+
+
+def test_range_probes_preserve_numbering_and_decimals():
+    pool = design_scenarios("库存：\n1. 库存区间查询，限非负整数\n3. 金额大于0.5时审核")
+    assert len(pool) == 2 and pool[1]["source"].startswith("3.")
+    assert {"等价类", "边界值", "数据对账"} <= pool[0]["methods"].keys()
+    assert {"零", "负数", "上下限相等", "仅上限"} <= set(pool[0]["probes"])
+    assert "状态迁移" in pool[1]["methods"]
+    assert trace_design(pool, [{"_runtime_scenario_ids": ["R9"]}])["gaps"]
+
+
+def test_no_score_for_padding():
+    engine = ScoreEngine()
+    case = {"用例步骤": "点击重置按钮", "预期结果": "条件清空", "知识库关联": "重置规则"}
+    padded = {k: (v + "\n") * 4 for k, v in case.items()}
+    assert engine._score_completeness(case) == engine._score_completeness(padded)
+    assert engine._score_coverage(case) == engine._score_coverage(padded)
+    assert engine.score(case) == engine.score(dict(case, 前置条件="已登录"))
+
+
+def test_design_evidence_and_redundancy():
+    pool = design_scenarios("库存区间查询")
+    case = {"用例步骤": "1. 点击“查询”按钮", "预期结果": "返回库存为10的商品"}
+    assert not trace_design(pool, [case])["method_evidence"]
+    case["_runtime_method_evidence"] = {"边界值": "库存为10"}
+    assert trace_design(pool, [case])["method_evidence"][0]["method"] == "边界值"
+    case["_runtime_method_evidence"] = {"边界值": "库存为11"}
+    assert trace_design(pool, [case])["warnings"]
+    assert not trace_design(pool, [case])["method_evidence"]
+    assert Auditor._flow_signature(case) == Auditor._flow_signature(dict(case, 用例步骤="单击查询按钮。"))
+    assert Auditor._flow_signature(case) != Auditor._flow_signature(dict(case, 预期结果="不返回库存为10的商品"))
+
+
+def test_missing_rule_blocks_export_and_short_cases_export_15_columns(monkeypatch, tmp_path):
+    monkeypatch.setattr(dir_validator, "_load_module_hierarchy", lambda: {"销售": {"订单": ["查询"]}})
+    requirement = "1. 重置清空查询条件\n3. 查询显示订单列表"
+    retriever = Mock()
+    retriever.retrieve.return_value = [{"id": "demo", "content": {"rule_description": requirement}}]
+    service = CaseGenerationService(
+        retriever=retriever, gateway=AuditGateway(), rules=RuleManager.default_field_value_rules()
+    )
+    reset = dict.fromkeys(ALL_FIELDS, "")
+    reset.update(
+        用例名称="销售订单查询重置条件",
+        用例目录="销售 - 订单 - 查询",
+        用例步骤="点击“重置”按钮",
+        预期结果="查询条件清空",
+        知识库关联=requirement,
+        用例类型="功能测试",
+        用例等级="高",
+        优先级="P1",
+        是否可自动化="是",
+        回归测试标识="是",
+        用例状态="正常",
+        _runtime_scenario_ids=["R1"],
+    )
+    partial = service.generate(requirement, "DEMO", candidate=reset)
+    assert partial["status"] == "generation_failed"
+    assert "R2" in partial["design"]["gaps"][0]
+    assert not partial["release_decision"]["can_deliver"]
+    query = dict(
+        reset,
+        用例名称="销售订单查询显示列表",
+        用例步骤="点击查询按钮",
+        预期结果="显示订单列表",
+        _runtime_scenario_ids=["R2"],
+    )
+    result = service.generate(requirement, "DEMO", candidate=[reset, query])
+    assert result["status"] == "ready", result["generation_errors"]
+    assert result["release_decision"]["can_deliver"]
+    legacy = [dict(row) for row in (reset, query)]
+    for row in legacy:
+        row.pop("_runtime_scenario_ids")
+    repaired = service.generate(requirement, "DEMO", candidate=legacy)
+    assert repaired["status"] == "ready_with_warnings"
+    assert repaired["design"]["case_indices"] == {"R1": [1], "R2": [2]}
+    assert repaired["release_decision"]["can_deliver"]
+    assert service.generate(requirement, "DEMO", candidate=legacy[:1])["status"] == "generation_failed"
+    calls = []
+
+    class Provider:
+        def generate_cases(self, text):
+            return [reset]
+
+        def supplement_cases(self, text, missing):
+            calls.append(missing)
+            return [query]
+
+    service.provider_factory = lambda **kwargs: Provider()
+    supplemented = service.generate(requirement, "DEMO", provider="self-hosted-llm")
+    assert calls == [["R2"]]
+    assert supplemented["status"] == "ready" and len(supplemented["cases"]) == 2
+    path = ExcelGenerator.generate(result["cases"], str(tmp_path / "design.xlsx"))
+    workbook = load_workbook(path)
+    assert [cell.value for cell in workbook.active[1]] == list(ALL_FIELDS)
+    assert workbook.active.max_row == 3
+    workbook.close()
+
+
+def test_normalized_evidence_keeps_numeric_boundaries():
+    pool = design_scenarios("库存查询")
+    row = dict(
+        用例步骤="点击“查询”按钮",
+        预期结果="库存为-10.5",
+        _runtime_scenario_ids=[" r1 "],
+        _runtime_method_evidence={"等价类": "点击查询按钮", "边界值": "10"},
+    )
+    design = trace_design(pool, [row])
+    assert not design["gaps"] and design["warnings"]
+    assert [x["method"] for x in design["method_evidence"]] == ["等价类"]
+    row.update(预期结果="库存为1、2", _runtime_method_evidence={"边界值": "库存为12"})
+    assert not trace_design(pool, [row])["method_evidence"]

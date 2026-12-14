@@ -55,9 +55,13 @@ def generate_case(
     report = runtime_dir("reports") / f"case_generation_{uuid.uuid4().hex}.json"
     report.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"生成诊断: {report}")
+    for message in result.get("design", {}).get("gaps", []) + result.get("design", {}).get("review", []):
+        print(f"场景复核: {message}")
     if result.get("semantic_status") == "unverified":
         print("业务语义未验证：当前仅完成已实现的结构审核，请核对业务依据。")
-    if result["status"] != "ready":
+    for warning in result.get("design", {}).get("warnings", []):
+        print(f"设计提示：{warning}")
+    if result["status"] not in {"ready", "ready_with_warnings"}:
         if result["status"] == "generation_failed":
             print("生成内容未通过自动校验；这是生成问题，无需确认固定字段。详情见生成诊断。")
         for question in result["questions"]:
@@ -101,6 +105,10 @@ def main():
     parser = argparse.ArgumentParser(description="需求生成与用例版本管理")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("list-templates")
+    design = commands.add_parser("design", help="预览需求场景池与设计方法，不导出用例")
+    source = design.add_mutually_exclusive_group(required=True)
+    source.add_argument("--requirement")
+    source.add_argument("--requirement-file", type=Path)
     gen = commands.add_parser("generate")
     gen.add_argument("--module", "-m", required=True)
     gen.add_argument("--function", "-f", required=True)
@@ -141,6 +149,14 @@ def main():
     try:
         if args.command == "list-templates":
             list_templates()
+            return 0
+        if args.command == "design":
+            from modules.trae_test.utils.case_design import design_scenarios
+
+            text = args.requirement_file.read_text(encoding="utf-8") if args.requirement_file else args.requirement
+            if not text.strip():
+                raise ValueError("需求正文不能为空")
+            print(json.dumps(design_scenarios(text), ensure_ascii=False, indent=2))
             return 0
         if args.command == "generate":
             requirement = (

@@ -78,7 +78,7 @@ class TestScoreEngine:
     def test_score_normal_case(self):
         """测试正常用例评分"""
         score = self.engine.score(self.TC_001)
-        assert score == 46.15  # Six populated structural fields, not business quality.
+        assert score == 50.0  # Six of twelve scored fields. Preconditions are optional.
 
     def test_score_cold_start(self):
         """测试冷启动评分（执行次数不足时强制触发审查）"""

@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .runtime_paths import project_root
-from .template_builder import ALL_FIELDS
+from .template_builder import ALL_FIELDS, RUNTIME_FIELDS
 
 
 class CaseRegistry:
@@ -164,8 +164,9 @@ class CaseRegistry:
                     raise ValueError("Existing title: specify case_id and reason to update")
                 case_id = "TC-" + uuid.uuid4().hex
             saved = {key: case[key] for key in ALL_FIELDS}
-            if case.get("_runtime_rule_binding"):
-                saved["_runtime_rule_binding"] = case["_runtime_rule_binding"]
+            for key in sorted(RUNTIME_FIELDS):
+                if key in case:
+                    saved[key] = case[key]
             content = json.dumps(saved, ensure_ascii=False)
             db.execute(
                 "INSERT INTO cases VALUES (?,?,?,?,?,?,?,?,?)",

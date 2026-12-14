@@ -121,6 +121,31 @@ def test_registration_reuses_content_and_preserves_versions(tmp_path):
     assert len(registry.list_cases(active_only=False)) == 2
 
 
+def test_registration_preserves_runtime_audit_and_coverage_contract(tmp_path):
+    registry = CaseRegistry(tmp_path / "cases.sqlite3")
+    case = sample_case()
+    case["_runtime_coverage_matrix"] = {
+        "business_rules": ["R-EXPORT-MENU"],
+        "business_objects": ["商品销量报表"],
+        "normal_scenarios": ["导出选项可见"],
+        "abnormal_scenarios": [],
+        "boundary_scenarios": [],
+        "rollback_scenarios": [],
+        "exclusions": [],
+    }
+    case["_runtime_coverage_matrix_version"] = "1.0"
+
+    case_id, version = registry.save(case, "REQ-DEMO")
+    stored_row = registry.list_cases("REQ-DEMO")[0]
+    stored = stored_row["content"]
+
+    assert (case_id, version) == (stored_row["case_id"], 1)
+    assert stored["_runtime_quality"] == case["_runtime_quality"]
+    assert stored["_runtime_quality_version"] == case["_runtime_quality_version"]
+    assert stored["_runtime_coverage_matrix"] == case["_runtime_coverage_matrix"]
+    assert stored["_runtime_coverage_matrix_version"] == case["_runtime_coverage_matrix_version"]
+
+
 def test_registry_rejects_unaudited_cases(tmp_path):
     case = sample_case()
     case["_runtime_quality"]["final_audit_passed"] = False

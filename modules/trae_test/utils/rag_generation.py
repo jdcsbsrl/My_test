@@ -18,6 +18,7 @@ from modules.trae_test.orchestrator.audit_gateway import AuditGateway
 from modules.trae_test.orchestrator.config import AuditConfig
 
 from .knowledge_retriever import KnowledgeRetriever
+from .case_design import design_prompt
 from .template_builder import ALL_FIELDS, FIXED_CASE_CREATOR
 from .test_case_strategy import TestCaseScoreEngine, TestCaseStrategy
 
@@ -221,6 +222,15 @@ class SelfHostedLLMRAGCaseGenerator:
         prompt = self._build_batch_prompt(query, context)
         return self._parse_cases(self._request(prompt))
 
+    def supplement_cases(self, query: str, missing: list[str]) -> list[dict[str, Any]]:
+        """沿用原场景编号和检索范围，仅补充未覆盖项。"""
+        retrieved = self.retriever.retrieve(query, mode="hybrid")
+        context = context_to_text(retrieved if isinstance(retrieved, list) else [], limit=5)
+        prompt = self._build_batch_prompt(query, context)
+        prompt += "\n本轮只补充这些编号：" + "、".join(missing) + "。依据不足返回空数组。"
+        raw = self._request(prompt)
+        return self._parse_cases(raw, allow_empty=True)
+
     def _request(self, prompt: str) -> str:
         payload = json.dumps(self._build_payload(prompt), ensure_ascii=False).encode("utf-8")
         request = urllib.request.Request(
@@ -260,7 +270,7 @@ class SelfHostedLLMRAGCaseGenerator:
             f"测试需求：{query}\n"
             f"RAG知识上下文：{context}\n"
             "固定字段由程序填入，不要改变固定模板。用例目录必须使用依据中的真实三级导航。\n"
-            "前置条件至少两个分点，步骤至少三个分点，预期至少两个可观察分点；不得凑通用句子。\n"
+            "前置条件无特殊依赖时留空，至少一个明确操作和一个可观察预期，不凑分点。\n"
             "只能使用需求或知识上下文支持的业务规则、数值和页面对象；缺失信息留空，不得编造。\n"
             "知识库关联填写实际采用的规则依据，不要仅重复需求标题。\n"
         )
@@ -269,7 +279,7 @@ class SelfHostedLLMRAGCaseGenerator:
         fields = "、".join(ALL_FIELDS)
         return (
             "你是ERP测试用例生成器。只返回JSON数组，不要Markdown。\n"
-            f"数组中的每项必须包含且仅包含以下15个字段：{fields}。\n"
+            f"数组中的每项必须包含以下15个正式字段：{fields}。\n"
             f"创建人必须填写：{self.creator}；优先级必须是P0/P1/P2；用例等级必须是高/中/低。\n"
             f"测试需求：{query}\n"
             f"RAG知识上下文：{context}\n"
@@ -277,7 +287,7 @@ class SelfHostedLLMRAGCaseGenerator:
             "覆盖适用的正常、异常、边界和回滚场景，但只有在需求或知识明确支持时才生成；不要重复拆分同一场景。\n"
             "不得补造规则、数值、测试数据或页面对象；遇到会影响预期结果的歧义时不要自行选择解释。\n"
             "固定字段由程序填入，不要改变固定模板；用例目录必须使用依据中的真实三级导航。\n"
-            "每条用例前置条件至少两个分点，步骤至少三个分点，预期至少两个可观察分点。\n"
+            f"{design_prompt(query)}\n"
             "只生成有依据的用例；如果依据只支持一个独立场景才返回一条，禁止为了数量凑数。\n"
             "知识库关联填写每条用例实际采用的规则依据，不要仅重复需求标题。\n"
         )
@@ -296,7 +306,7 @@ class SelfHostedLLMRAGCaseGenerator:
         data["创建人"] = FIXED_CASE_CREATOR
         return {field: data.get(field, "") for field in ALL_FIELDS}
 
-    def _parse_cases(self, raw: str) -> list[dict[str, Any]]:
+    def _parse_cases(self, raw: str, *, allow_empty: bool = False) -> list[dict[str, Any]]:
         data = json.loads(raw)
         data = self._extract_case_payload(data)
         if isinstance(data, str):
@@ -311,7 +321,7 @@ class SelfHostedLLMRAGCaseGenerator:
         elif isinstance(data, dict):
             # Backward compatibility with providers that still return one object.
             data = [data]
-        if not isinstance(data, list) or not data:
+        if not isinstance(data, list) or (not data and not allow_empty):
             raise ValueError("LLM response must contain a non-empty array of cases")
         cases = []
         for index, item in enumerate(data, start=1):
@@ -319,7 +329,11 @@ class SelfHostedLLMRAGCaseGenerator:
                 raise ValueError(f"LLM response item {index} must be a case object")
             # Model output cannot choose the configured creator or add template fields.
             item["创建人"] = FIXED_CASE_CREATOR
-            cases.append({field: item.get(field, "") for field in ALL_FIELDS})
+            case = {field: item.get(field, "") for field in ALL_FIELDS}
+            for key in ("_runtime_scenario_ids", "_runtime_method_evidence"):
+                if key in item:
+                    case[key] = item[key]
+            cases.append(case)
         return cases
 
     @staticmethod

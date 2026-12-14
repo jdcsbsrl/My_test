@@ -134,12 +134,19 @@ class TestCaseBusinessContentAudit:
         assert "TC_STEP_PAGE_OBJECT_REQUIRED" not in codes
         assert "TC_EXPECTED_OBSERVABLE_REQUIRED" not in codes
 
-    def test_requires_pointwise_minimums(self):
+    def test_short_cases_require_specific_content(self):
         from modules.trae_test.orchestrator.auditors.test_case_auditor import TestCaseAuditor
 
         result = TestCaseAuditor().audit([self._case(前置条件="已登录", 用例步骤="进入页面", 预期结果="成功")])
         codes = {issue.rule_id for issue in result.issues if issue.severity == "error"}
-        assert {"TC_PRECONDITIONS_MIN_COUNT", "TC_STEPS_MIN_COUNT", "TC_EXPECTED_MIN_COUNT"} <= codes
+        assert {"TC_STEP_VAGUE", "TC_EXPECTED_VAGUE"} <= codes
+
+    def test_concise_reset_case(self):
+        from modules.trae_test.orchestrator.auditors.test_case_auditor import TestCaseAuditor
+
+        case = self._case(前置条件="", 用例步骤="点击“重置”按钮", 预期结果="查询条件清空")
+        result = TestCaseAuditor().audit([case])
+        assert not any(issue.rule_id.startswith(("TC_STEP", "TC_PRECON", "TC_EXPECTED")) for issue in result.issues)
 
     def test_rejects_rough_steps_and_unobservable_results(self):
         from modules.trae_test.orchestrator.auditors.test_case_auditor import TestCaseAuditor

@@ -588,12 +588,6 @@ class TestCaseScoreEngine:
     _COLD_START_THRESHOLD = 10
     _COLD_START_BASE_SCORE = 50
     _COVERAGE_BASELINE_EMPTY = 30
-    _COVERAGE_BASELINE_SHORT_KEYWORD = 40
-    _COVERAGE_SHORT_KEYWORD_LENGTH = 10
-    _COVERAGE_SCORE_MULTIPLIER = 10
-    _COMPLETENESS_STEPS_THRESHOLD_HIGH = 3
-    _COMPLETENESS_STEPS_THRESHOLD_LOW = 1
-    _COMPLETENESS_EXPECTED_THRESHOLD = 2
     _STATIC_DIMENSIONS = ["coverage", "completeness"]  # 静态质量维度
 
     @classmethod
@@ -641,7 +635,7 @@ class TestCaseScoreEngine:
         """Return structural completeness only; never infer business correctness."""
         from .template_builder import ALL_FIELDS
 
-        fields = [field for field in ALL_FIELDS if field not in {"需求ID", "质量评分"}]
+        fields = [field for field in ALL_FIELDS if field not in {"需求ID", "质量评分", "前置条件"}]
         present = sum(isinstance(case.get(field), str) and bool(case[field].strip()) for field in fields)
         return round(100.0 * present / len(fields), 2)
 
@@ -705,35 +699,16 @@ class TestCaseScoreEngine:
         return {k: v / total for k, v in adjusted_weights.items()}
 
     def _score_coverage(self, case: dict[str, Any]) -> float:
-        """评分：覆盖率（0-100）"""
+        """仅检查依据是否存在。实际规则覆盖由需求级审核检查。"""
         knowledge = case.get("知识库关联", "")
-        if not knowledge:
-            return self._COVERAGE_BASELINE_EMPTY
-        # 仅存关键词（如"销售订单"）时给予基准分，避免被过度惩罚
-        if len(knowledge) < self._COVERAGE_SHORT_KEYWORD_LENGTH:
-            return self._COVERAGE_BASELINE_SHORT_KEYWORD
-        return min(100, len(knowledge) * self._COVERAGE_SCORE_MULTIPLIER)
+        return 100 if knowledge and str(knowledge).strip() else self._COVERAGE_BASELINE_EMPTY
 
     def _score_completeness(self, case: dict[str, Any]) -> float:
         """评分：完整性（0-100）"""
         steps = case.get("用例步骤", "")
         expected = case.get("预期结果", "")
 
-        step_count = len([s for s in steps.split("\n") if s.strip()]) if steps else 0
-        expected_count = len([e for e in expected.split("\n") if e.strip()]) if expected else 0
-
-        score = 0
-        if step_count >= self._COMPLETENESS_STEPS_THRESHOLD_HIGH:
-            score += 50
-        elif step_count >= self._COMPLETENESS_STEPS_THRESHOLD_LOW:
-            score += 25
-
-        if expected_count >= self._COMPLETENESS_EXPECTED_THRESHOLD:
-            score += 50
-        elif expected_count >= 1:
-            score += 25
-
-        return score
+        return 50 * sum(bool(str(value or "").strip()) for value in (steps, expected))
 
     def _score_priority(self, case: dict[str, Any]) -> float:
         """评分：优先级（0-100）

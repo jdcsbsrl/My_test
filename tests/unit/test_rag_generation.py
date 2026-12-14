@@ -201,3 +201,11 @@ def test_self_hosted_llm_provider_parses_openai_compatible_response(monkeypatch)
 
     assert case["用例名称"] == "测试币种更换"
     assert case["创建人"] == "余小龙"
+
+
+def test_supplement_keeps_rule_numbers_and_accepts_empty_response(monkeypatch):
+    generator = SelfHostedLLMRAGCaseGenerator(endpoint="http://127.0.0.1:11434/generate", retriever=StubRetriever())
+    prompts = []
+    monkeypatch.setattr(generator, "_request", lambda prompt: prompts.append(prompt) or '{"response":"[]"}')
+    assert generator.supplement_cases("查询订单。取消订单", ["R2"]) == []
+    assert "本轮只补充这些编号：R2" in prompts[0]

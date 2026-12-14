@@ -5,6 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 from hashlib import sha256
 
+from .case_design import design_scenarios, trace_design
 from .template_builder import ALL_FIELDS, LEGACY_RUNTIME_FIELDS
 from .runtime_quality import attach_runtime_quality, read_runtime_quality
 from .test_case_strategy import TestCaseOptimizer, TestCaseScoreEngine
@@ -91,6 +92,7 @@ class CaseGenerationService:
         from .rag_generation import LocalRuleRAGCaseGenerator, SelfHostedLLMRAGCaseGenerator
         from ..orchestrator.release_quality_gate import ReleaseQualityGate
 
+        pool = design_scenarios(requirement)
         factories = {"local-rule": LocalRuleRAGCaseGenerator, "self-hosted-llm": SelfHostedLLMRAGCaseGenerator}
         factory = self.provider_factory or factories[provider]
         if candidate is not None:
@@ -102,6 +104,7 @@ class CaseGenerationService:
                     "cases": [],
                     "questions": [],
                     "sources": items,
+                    "design": {"pool": pool},
                     "generation_errors": [
                         "local-rule是评估基线，不具备从任意需求生成可执行步骤的能力。"
                         "请由本地Agent提交候选内容，或使用已配置的self-hosted-llm；无需确认固定字段。"
@@ -116,6 +119,22 @@ class CaseGenerationService:
             )
             candidate_cases = self._normalize_cases(generated, "Generated output")
 
+        design = trace_design(pool, candidate_cases)
+        if candidate is None and provider == "self-hosted-llm" and design["missing_ids"]:
+            supplement = getattr(type(generator), "supplement_cases", None)
+            if callable(supplement):
+                missing = design["missing_ids"]
+                try:
+                    extra = supplement(generator, requirement, missing)
+                except (ValueError, RuntimeError, OSError):
+                    design["warnings"].append("补充生成失败，保留原候选和规则缺口")
+                else:
+                    for row in extra:
+                        mapped = trace_design(pool, [row])["case_indices"]
+                        if any(mapped[k] for k in missing) and row not in candidate_cases:
+                            candidate_cases.append(row)
+                    design = trace_design(pool, candidate_cases)
+                design["supplement_requested"] = missing
         cases = []
         for draft in candidate_cases:
             # Never trust runtime approval flags supplied by a draft. Only carry
@@ -137,7 +156,9 @@ class CaseGenerationService:
             case["质量评分"] = read_runtime_quality(case).final_score
             cases.append(case)
 
-        result = self.gateway.audit(cases, "test_case", {"block_on_fail": False, "knowledge_sources": items})
+        result = self.gateway.audit(
+            cases, "test_case", {"block_on_fail": False, "knowledge_sources": items, "case_design": design}
+        )
         for case in cases:
             quality = read_runtime_quality(case)
             quality.final_audit_passed = result.passed
@@ -152,10 +173,14 @@ class CaseGenerationService:
         # A model formatting/field failure is a generation defect, not a question the user must approve.
         information_rules = {"TC_EVIDENCE_REQUIRED", "REQ_COVERAGE_INCOMPLETE", "REQ_SCOPE_BOUNDARY_VIOLATION"}
         questions = list(dict.fromkeys(issue.message for issue in errors if issue.rule_id in information_rules))
+        status = "needs_information" if questions else "generation_failed"
+        if result.passed:
+            status = "ready_with_warnings" if design["warnings"] else "ready"
         return {
-            "status": "ready" if result.passed else "needs_information" if questions else "generation_failed",
+            "status": status,
             "cases": cases,
             "case_count": len(cases),
+            "design": design,
             "audit": result.to_dict(),
             "questions": questions,
             "generation_errors": [issue.message for issue in errors if issue.rule_id not in information_rules],
