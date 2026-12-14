@@ -279,10 +279,110 @@ def run_regression_tests(*, env_name: str = "test", scope: str = "module"):
     return report
 
 
+_OPEN_FIELDS = "问题类型 已查路径 原因 影响 下一步 所需支持"
+_DELIVERY_FIELDS = {
+    "通过": "预期结果 预期依据",
+    "缺陷": "标题 模块 严重程度 前置条件 复现步骤 实际结果 预期结果 预期依据 复现情况 影响 根因状态 回归范围",
+    "数据不足": "已查路径 角色与入口 补充步骤 字段与条件 最少数量 就绪检查 副作用与清理 影响 下一步",
+    **dict.fromkeys(("验证不完整", "待确认", "阻断", "跳过", "未执行"), _OPEN_FIELDS),
+}
+
+
+def audit_delivery(data: object):
+    """检查需求交付材料的结构，不推断业务结论。"""
+    from modules.trae_test.orchestrator.audit_models import AuditIssue, AuditResult
+
+    result = AuditResult()
+
+    def error(location: str, message: str) -> None:
+        result.issues.append(AuditIssue("error", "DELIVERY", "report", message, location))
+
+    def require(row: dict, fields: str, location: str) -> None:
+        for name in fields.split():
+            value = row.get(name)
+            if not isinstance(value, str) or not value.strip():
+                error(location, f"缺少有效文本：{name}")
+
+    if not isinstance(data, dict):
+        error("报告", "顶层必须是对象")
+        return result
+    require(data, "环境 角色 范围 周期与样本 验收建议 风险 用户待办 数据变更与清理", "报告")
+    plan, rows = data.get("计划"), data.get("结果")
+    if not isinstance(plan, dict) or not plan or not isinstance(rows, dict):
+        error("报告", "需要非空计划和结果映射")
+        return result
+    advice = data.get("验收建议")
+    if advice not in ("建议通过", "有条件通过", "不建议通过", "暂无法判定"):
+        error("报告", "验收建议无效")
+    for key in sorted(rows.keys() - plan.keys()):
+        error(key, "结果未列入计划")
+    for key, priority in plan.items():
+        if not key.strip() or priority not in ("关键", "普通"):
+            error(key, "检查场景编号及优先级")
+        row = rows.get(key)
+        if not isinstance(row, dict):
+            error(key, "缺少场景结果对象")
+            continue
+        status = row.get("状态")
+        if not isinstance(status, str) or status not in _DELIVERY_FIELDS:
+            error(key, "缺少或不支持的状态")
+            continue
+        require(row, "观察 证据 " + _DELIVERY_FIELDS[status], key)
+        if status != "通过" and (advice == "建议通过" or (priority == "关键" and advice == "有条件通过")):
+            error(key, "场景结论不支持该验收建议")
+    return result
+
+
+def _unique_fields(pairs: list) -> dict:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("重复字段或场景编号")
+    return fields
+
+
+def delivery_batch(data, path):
+    """仅导出已明确映射及脱敏的字段，不复制原始样本。"""
+    if path.resolve().parent != (PROJECT_ROOT / ".runtime/reports").resolve():
+        raise ValueError("归档来源应为本地报告目录")
+    batch = {key: data[key] for key in ("需求", "时间", "轮次")}
+    batch["环境"] = data["环境"].lower()
+    batch["明细"] = []
+    for key, row in data["结果"].items():
+        state = {"缺陷": "失败", "验证不完整": "部分验证"}.get(row["状态"], row["状态"])
+        item = {"场景": key, "结果": state, "摘要": row["归档摘要"], "方式": row["方式"], "依据": [path.name]}
+        if row.get("缺陷编号"):
+            item["缺陷"] = row["缺陷编号"]
+        if state not in ("通过", "失败"):
+            item["下一步"] = row["归档下一步"]
+        batch["明细"].append(item)
+    return batch
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="生成 test_erp 回归测试 HTML/JSON 报告")
-    parser.add_argument("--run-regression", action="store_true", help="执行回归测试并生成报告")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--run-regression", action="store_true", help="执行回归测试并生成报告")
+    actions.add_argument("--check-delivery", type=Path, help="只审核需求交付 JSON，不执行回归")
+    parser.add_argument("--archive", action="store_true", help="审核成功后按脱敏映射归档到需求计划")
     args = parser.parse_args()
+    if args.archive and not args.check_delivery:
+        parser.error("--archive 需要 --check-delivery")
+    if args.check_delivery:
+        try:
+            data = json.loads(args.check_delivery.read_text(encoding="utf-8-sig"), object_pairs_hook=_unique_fields)
+        except (OSError, ValueError) as exc:
+            parser.error(f"无法读取交付明细：{exc}")
+        result = audit_delivery(data)
+        print(json.dumps(result.to_dict(), ensure_ascii=False))
+        if args.archive and result.passed:
+            from tools.plan_to_html import dossier
+
+            try:
+                batch = delivery_batch(data, args.check_delivery)
+                dossier(PROJECT_ROOT / "workspace", batch["需求"], batch=batch, personal=False)
+            except (KeyError, ValueError, OSError, TypeError, AttributeError) as exc:
+                parser.error(f"交付审核通过但未归档：{exc}")
+        return 0 if result.passed else 2
     if not args.run_regression:
         parser.print_help()
         return 0
