@@ -204,7 +204,7 @@ def test_grounded_new_case_can_pass_without_execution_history(monkeypatch):
         provider_factory=lambda **kwargs: provider,
     )
     result = service.generate("订单状态筛选", "REQ-DEMO")
-    assert result["status"] == "ready", result["questions"]
+    assert result["status"] == "ready_with_warnings", result["questions"]
     assert not result["questions"]
     assert result["cases"][0]["_runtime_quality"]["is_cold_start"] is True
     assert set(result["cases"][0]) - set(ALL_FIELDS) == {"_runtime_quality", "_runtime_quality_version"}

@@ -215,6 +215,7 @@
 </div>
 
 <main>
+  <section id="archiveView" class="panel" hidden></section>
   <section class="hero" id="hero"></section>
   <section class="panel brief-grid" id="brief"></section>
   <section class="panel" id="lifecycle">
@@ -528,11 +529,11 @@ var PLAN = __PLAN_DATA__;
       if (!legacyEnv || data.计划 !== PLAN.sourceName || !Array.isArray(data.场景)) throw Error('旧记录只可导回同名计划，请核实环境');
       data.场景.forEach(function (item) {
         var scene = scenes.get(item.编号);
-        if (!scene || scene.title !== item.名称 || next[legacyEnv][scene.id]) throw Error('旧场景与当前计划不一致');
+        if (!scene || next[legacyEnv][scene.id]) throw Error('旧场景与当前计划不一致');
         var legacy = cleanRecord({done:item.已执行, verdict:item.结论 === '未填写' ? '' : item.结论,
           defect:item.缺陷编号, note:item.备注, signature:scene.signature});
         next[legacyEnv][scene.id] = {done:false, verdict:'', defect:'', note:'', signature:scene.signature,
-          history:['旧记录无规则指纹，请复核 · ' + snapshot(legacy)]};
+          history:['旧记录无规则指纹，请复核 · ' + item.名称 + ' · ' + snapshot(legacy)]};
       });
     }
     ledger = next; state = ledger[env];
@@ -805,6 +806,26 @@ var PLAN = __PLAN_DATA__;
     setTimeout(function () { URL.revokeObjectURL(link.href); }, 1000);
   };
   renderHero();
+  if (PLAN.ledger) {
+    const a=PLAN.ledger, box=$('#archiveView');
+    box.hidden=false;
+    let content='<h2>需求概览 · '+esc(PLAN.requirementId)+'</h2><p>'+esc((PLAN.progress||[]).join(' '))+'</p>';
+    if(a.累计){
+      content+='<p>'+esc(a.发布建议)+'</p>';
+      for(const env of ['test','uat']){
+        const v=a.累计[env];
+        content+='<details><summary>'+env.toUpperCase()+' 整场景通过 '+v.通过+'/'+v.范围+' · 待核 '+esc(v.待核.join('、')||'无')+'</summary>';
+        for(const [id,x] of Object.entries(v.场景))content+='<p>'+esc([id,x.结果,x.摘要,x.下一步].filter(Boolean).join(' · '))+'</p>';
+        content+='</details>';
+      }
+      content+='<details><summary>缺陷追踪 · 未关闭 '+a.未关闭+'</summary>';
+      for(const b of a.缺陷)content+='<p>'+esc([b.场景,b.缺陷,b.状态,b.摘要].join(' · '))+'</p>';
+      content+='</details><details><summary>测试历史 · '+a.历史.length+' 批</summary>';
+      for(const x of a.历史)content+='<p>'+esc([x.时间,x.环境,x.轮次].join(' · '))+'</p>';
+      content+='</details>';
+    }else content+='<p>'+esc(a.状态||'暂无归档')+'</p>';
+    box.innerHTML=content;
+  }
   renderStats();
   renderPrecheck();
   renderWaveNav();

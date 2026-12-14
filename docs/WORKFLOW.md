@@ -32,3 +32,9 @@
 ## 查询已测需求
 
 助手每轮测试后按 [累计测试规则](AUTO_TEST_WORKFLOW.md) 登记，咨询先恢复需求档案。执行 python tools/test_portfolio.py 可刷新离线工作台快照。原始报告仍用于证据复核。
+
+## 双周迭代
+
+本期 2026-12-02 至 2026-12-15，之后按 14 天计算。个人工作台按首次建档日推算初始迭代。未完成的已知事项跨期保留，已发布、已取消和暂停折叠，旧资料缺少进度时独立筛选。工作台是离线快照，不自动登录 TAPD。每次开始需求工作时执行 python tools/test_portfolio.py 刷新，阶段变化用 python tools/plan_to_html.py --resume 数字编号 --stage 阶段 --note 依据。正式用例仅在明确要求时导出。历史迁移先列清单，既有文件保持原位。
+
+提交检查使用 --check-index。无暂存变更时 index_check.checked 为 false，不能据此确认提交完整。--checkout 核对整个索引。--blocking-only 保留 audit_exit_code 审核原值，exit_code 与命令实际退出码一致。

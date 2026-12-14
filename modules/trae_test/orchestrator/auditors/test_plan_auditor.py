@@ -205,16 +205,17 @@ class TestPlanAuditor:
     def _check_path(self, path: Path, result: AuditResult, context: dict) -> None:
         normalized = path.as_posix()
         match = re.search(r"(?:^|/)workspace/(\d{8})/([^/]+)$", normalized, re.IGNORECASE)
-        if not match:
-            result.add_error("TEST_PLAN_PATH_INVALID", "测试计划必须放在 workspace/YYYYMMDD/ 下", normalized)
-        else:
+        named = re.search(r"(?:^|/)workspace/需求/([0-9]{4})/[0-9]+_[^/]+/测试计划\.md$", normalized)
+        if not match and not named:
+            result.add_error("TEST_PLAN_PATH_INVALID", "测试计划须放入需求目录或兼容日期目录", normalized)
+        elif match:
             try:
                 datetime.strptime(match.group(1), "%Y%m%d")
             except ValueError:
                 result.add_error("TEST_PLAN_DATE_INVALID", "测试计划目录日期必须为有效 YYYYMMDD", normalized)
 
         filename = path.name
-        if not self.PLAN_NAME_PATTERN.fullmatch(filename):
+        if not named and not self.PLAN_NAME_PATTERN.fullmatch(filename):
             result.add_error(
                 "TEST_PLAN_NAME_INVALID", "测试计划文件名应为 需求{ID}{名称}_测试计划.md，可附 _修订NN", filename
             )

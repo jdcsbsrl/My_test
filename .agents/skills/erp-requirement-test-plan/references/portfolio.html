@@ -19,7 +19,10 @@ dialog{width:min(600px,94%);color:inherit}dialog::backdrop{background:#082e36aa}
 </style>
 <header><div class="flex spread"><div><h1>我的测试工作台</h1><p>ERP　/　需求、回归与个人记录</p></div>
 <div class="flex"><button id="load">导入记录</button><input type="file" id="file" hidden accept=".json"><button id="backup">导出备份</button><button id="new">＋ 追加记录</button></div></div></header>
-<main><div id="stats"></div>
+<main><div class="flex spread"><h2 id="period"></h2>
+<select id="scope" aria-label="需求范围"><option>当前与结转</option><option>需核实</option><option>优先测试</option><option>等待</option><option>结转</option><option>进度待核</option><option>历史</option><option>暂停</option><option>全部</option></select></div>
+<p id="rollover" class="muted"></p>
+<div id="older" class="warn" hidden><span id="olderCount"></span> <button id="olderShow">查看进度待核</button> <button id="allShow">查看全部</button></div><div id="stats"></div>
 <div class="flex spread"><nav class="flex" id="tabs"></nav><span class="muted">本地快照 · 不同步 TAPD · 请定期导出</span></div>
 <div role="status" id="msg"></div>
 <div id="layout"><aside><input type="search" id="search" style="width:100%" placeholder="搜索需求、缺陷、数据、操作"><div id="list"></div></aside>
@@ -130,6 +133,7 @@ function detail(r){
   const log=forRow(r), tasks=log.filter(open), result=book.results[r.id];
   let out='<small>需求 '+esc(r.id)+'　·　最近归档 '+esc(r.date)+'</small><h2>'+esc(r.title)+'</h2><p class="tag">'+esc(phase(r))+'</p>';
   out+='<div class="flex">'+Object.entries(r.links).map(([k,v])=>'<a target="_blank" rel="noopener" href="'+esc(v)+'">'+esc(k)+' ↗</a>').join('')+'</div>';
+  out+='<p class="muted">建档迭代起点 '+esc(r.origin)+' · '+esc(r.group)+(r.carry?' · 跨期保留':'')+'</p>';
   if(r.warning)out+='<div class="warn">'+esc(r.warning)+'</div>';
   out+=cumulative(r);
   out+='<h3>当前待办</h3>'+items(tasks);
@@ -170,6 +174,7 @@ function reports(){
       return '<h3>'+n+'</h3><textarea rows="5" readonly style="width:100%">'+esc(lines.join('\n')||'暂无记录')+'</textarea>';
     }).join('')+items(hours);
 }
+$('scope').onchange=()=>{$('search').value='';render()};
 function render(){
   const q=$('search').value.toLowerCase().trim();
   const all=current();
@@ -177,9 +182,21 @@ function render(){
   $('stats').innerHTML=metrics.map(([k,n])=>'<button data-stat="'+k+'">'+k+'<b>'+n+'</b></button>').join('');
   $('tabs').innerHTML=pages.map(p=>'<button data-tab="'+p+'" class="'+(p===tab?'on':'')+'">'+p+'</button>').join('');
   const match=x=>JSON.stringify(x).toLowerCase().includes(q);
-  const shown=rows.filter(r=>match([r.id,r.title,r.ledger,forRow(r),book.results[r.id]]));
+  $('period').textContent='本期　'+(rows[0]?.iteration||'暂无需求');
+  const groups=['需核实','优先测试','等待','进度待核','历史','暂停'];
+  $('rollover').textContent=groups.map(g=>g+' '+rows.filter(r=>r.group===g).length).join('　')+
+    '　结转 '+rows.filter(r=>r.carry).length+' · 搜索包含历史';
+  const scope=$('scope').value;
+  const hiddenCount=rows.filter(r=>r.group==='进度待核'&&r.origin!==r.iteration.slice(0,10)).length;
+  $('older').hidden=!!q||scope!=='当前与结转'||!hiddenCount;
+  $('olderCount').textContent='另有 '+hiddenCount+' 个往期需求尚未确认进度，资料已保留。';
+  $('olderShow').onclick=()=>{$('scope').value='进度待核';render()};
+  $('allShow').onclick=()=>{$('scope').value='全部';render()};
+  const shown=rows.filter(r=>q?match([r.id,r.title,r.ledger,forRow(r),book.results[r.id]]):
+    scope==='全部'||(scope==='当前与结转'?(!['历史','暂停'].includes(r.group)&&(r.group!=='进度待核'||r.origin===r.iteration.slice(0,10))):
+    scope==='结转'?r.carry:r.group===scope));
   if(shown.length&&!shown.some(r=>r.id===selected))selected=shown[0].id;
-  $('list').innerHTML=shown.map(r=>'<button data-row="'+r.id+'" class="'+(selected===r.id?'selected':'')+'"><small>'+esc(r.id+' · '+phase(r))+'</small><br>'+esc(r.title)+'</button>').join('')||'没有匹配的需求';
+  $('list').innerHTML=shown.map(r=>'<button data-row="'+r.id+'" class="'+(selected===r.id?'selected':'')+'"><small>'+esc(r.id+' · '+r.group+(r.carry?' · 结转':'')+' · '+phase(r))+'</small><br>'+esc(r.title)+'</button>').join('')||'没有匹配的需求';
   $('new').disabled=!shown.length;
   const r=shown.find(x=>x.id===selected);
   if(tab===pages[0])$('detail').innerHTML=r?detail(r):'请调整搜索条件';

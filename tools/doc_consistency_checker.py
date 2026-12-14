@@ -6,6 +6,7 @@ import argparse
 import subprocess
 import json
 import re
+import posixpath
 from pathlib import Path
 
 CORE_DOCS = (
@@ -57,6 +58,28 @@ STALE_REFERENCES = (
 )
 
 
+def markdown_links(text):
+    """跳过代码块、行内代码和注释；保留真实链接，移除锚点。"""
+    visible = []
+    fence = ""
+    for line in text.splitlines():
+        if fence:
+            if re.fullmatch(r" {0,3}" + re.escape(fence[0]) + "{" + str(len(fence)) + r",}\s*", line):
+                fence = ""
+            continue
+        marker = re.match(r" {0,3}([\x60]{3,}|~{3,})", line)
+        if marker:
+            fence = marker.group(1)
+        elif not line.startswith(("    ", "\t")):
+            visible.append(line)
+    body = re.sub(r"<!--.*?-->", "", "\n".join(visible), flags=re.S)
+    body = re.sub(r"(\x60+).*?\1", "", body)
+    for raw in re.findall(r"\[[^\]]+\]\(([^)]+)\)", body):
+        target = raw.strip().strip("<>").split("#", 1)[0].split("?", 1)[0]
+        if target and not re.match(r"^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|//)", target):
+            yield target
+
+
 class DocConsistencyChecker:
     """Check links, routes, entry points, stale references and frontmatter."""
 
@@ -98,7 +121,7 @@ class DocConsistencyChecker:
 
     def check_cross_file_links(self, content: str, source_path: Path | None = None) -> None:
         source_path = source_path or (self.project_root / "AGENTS.md")
-        for raw_link in re.findall(r"\[[^\]]+\]\(([^)]+)\)", content):
+        for raw_link in markdown_links(content):
             link = raw_link.strip().strip("<>").split("#", 1)[0].split("?", 1)[0]
             if not link or link.startswith(("#", "http:", "https:", "mailto:")):
                 continue
@@ -155,6 +178,14 @@ class DocConsistencyChecker:
                 "",
             )
             body_lines = lines[end + 1 :]
+            if Path(relative_path).name == "PROJECT_ARTIFACT_PLACEMENT.md":
+                history = re.findall(r"^\|\s*v(\d+\.\d+(?:\.\d+)?)\s*\|", content, re.M)
+                if (history and history[-1].split(".")[:2] != frontmatter_version.split(".")[:2]) or re.search(
+                    r"^# .* v\d+\.", content, re.M
+                ):
+                    self._issue(
+                        "version_mismatch", "产物规范应使用无版本标题，历史末行须匹配当前主次版本", relative_path
+                    )
             metadata_lines = []
             for line in body_lines:
                 if re.match(r"^#{1,6}\s", line):
@@ -194,7 +225,7 @@ class DocConsistencyChecker:
                         str(path.relative_to(self.project_root)),
                     )
 
-    def check_index(self) -> None:
+    def check_index(self, *, checkout=False) -> None:
         """只读取 Git 索引。工作树里存在但未暂存的文件不能满足依赖。"""
 
         def git(*args):
@@ -205,6 +236,7 @@ class DocConsistencyChecker:
         plan = "tools/plan_to_html.py"
         portfolio = "tools/test_portfolio.py"
         dependencies = {
+            "requirement_space": ["tools/requirement_space.py"],
             "requirement_history": ["tools/requirement_history.py", plan, "tests/unit/test_plan_to_html.py"],
             "case_design": [design, "tests/unit/test_case_design.py"],
             "plan_to_html": [
@@ -217,24 +249,47 @@ class DocConsistencyChecker:
             "tapd-task-template.md": [refs + "tapd-task-template.md"],
         }
         try:
-            if not git("diff", "--cached", "--name-only").strip():
-                self._warning("INDEX_EMPTY", "暂存区无变更，尚不能确认本批依赖完整")
-            changes = git("diff", "--cached", "--numstat", "--no-renames", "--", "docs/*.md")
+            if not checkout and not git("diff", "--cached", "--name-only").strip():
+                self.index_status = "skipped_no_staged_changes"
+                return
+            self.index_status = "checkout" if checkout else "checked"
+            compare = ["--cached"]
+            if checkout and git("rev-list", "--parents", "-n", "1", "HEAD").strip().count(" "):
+                compare = ["HEAD^", "HEAD"]
+            changes = git(
+                "diff",
+                *compare,
+                "--numstat",
+                "--no-renames",
+                "--diff-filter=AM",
+                "--",
+                "docs/*.md",
+                "README.md",
+                "AGENTS.md",
+                ".agents/skills/*/SKILL.md",
+            )
             for line in changes.splitlines():
                 added, removed, path = line.split("\t", 2)
                 if added.isdigit() and removed.isdigit() and int(added) + int(removed) >= 20 and int(added):
                     current = git("show", ":" + path)
-                    patch = git("diff", "--cached", "-U0", "--", path)
+                    patch = git("diff", *compare, "-U0", "--", path)
                     for field in ("version:", "updated:"):
                         if not re.search(r"^\+" + field, patch, re.M) and re.search("^" + field, current, re.M):
                             self._warning("DOC_METADATA", f"较大改动，请复核 {field} 字段", path)
             tracked = set(git("ls-files", "-z").split("\0"))
+            workflow = ".github/workflows/ci-cd.yml"
+            offline = "tests/e2e/test_portfolio_offline.py"
+            if workflow in tracked and offline in git("show", ":" + workflow) and offline not in tracked:
+                self._issue("INDEX_DEPENDENCY", f"暂存区缺少 {offline}", workflow)
             for source in (
                 "AGENTS.md",
+                "README.md",
                 "modules/trae_test/utils/case_generation_service.py",
                 "modules/trae_test/utils/rag_generation.py",
                 "tools/case_generator_cli.py",
                 "tools/report_generator.py",
+                "tools/requirement_history.py",
+                "modules/trae_test/utils/excel_generator.py",
                 ".agents/skills/erp-requirement-test-plan/SKILL.md",
                 plan,
                 portfolio,
@@ -245,12 +300,35 @@ class DocConsistencyChecker:
                 if source not in tracked:
                     continue
                 text = git("show", ":" + source)
+                if source.endswith(".md"):
+                    for link in markdown_links(text):
+                        link = link.strip("<>").replace("\\", "/")
+                        if ":" in link or not link.endswith((".py", ".md", ".html")):
+                            continue
+                        if not link.startswith(("docs/", "tools/", "modules/", "tests/", ".agents/")):
+                            link = posixpath.join(posixpath.dirname(source), link)
+                        target = posixpath.normpath(link)
+                        if (
+                            target.startswith(("docs/", "tools/", "modules/", "tests/", ".agents/skills/"))
+                            and target not in tracked
+                        ):
+                            self._issue("INDEX_LINK", f"索引未包含引用目标 {target}", source)
                 for marker, paths in dependencies.items():
                     if marker in text or source in paths:
                         for path in paths:
                             if path not in tracked:
                                 self._issue("INDEX_DEPENDENCY", f"暂存区缺少 {path}", source)
-        except (OSError, subprocess.CalledProcessError) as exc:
+            for key in (
+                "tools/plan_to_html.py",
+                "tools/test_portfolio.py",
+                "tools/requirement_history.py",
+                "tools/requirement_space.py",
+                "tools/case_generator_cli.py",
+                "tools/report_generator.py",
+            ):
+                if "AGENTS.md" in tracked and key not in tracked:
+                    self._issue("INDEX_DEPENDENCY", f"暂存区缺少 {key}", "运行入口")
+        except (OSError, UnicodeError, subprocess.CalledProcessError) as exc:
             self._issue("INDEX_UNAVAILABLE", str(exc))
 
     def run(self) -> dict[str, object]:
@@ -281,11 +359,24 @@ def main() -> int:
     parser.add_argument("--root", type=Path, default=None, help="项目根目录")
     parser.add_argument("--json", action="store_true", help="仅输出机器可读 JSON")
     parser.add_argument("--check-index", action="store_true", help="额外核对用例和工作台提交依赖")
+    parser.add_argument("--checkout", action="store_true", help="CI 检查完整索引，即使没有待提交差异")
+    parser.add_argument("--blocking-only", action="store_true", help="警告保留在输出，仅错误阻断")
     args = parser.parse_args()
     checker = DocConsistencyChecker(args.root)
     if args.check_index:
-        checker.check_index()
+        checker.check_index(checkout=args.checkout)
     result = checker.run()
+    if args.check_index:
+        status = getattr(checker, "index_status", "unavailable")
+        result["index_check"] = {"status": status, "checked": status in ("checked", "checkout")}
+        if status == "skipped_no_staged_changes":
+            result["index_check"]["message"] = "暂无暂存变更，未检查本批提交依赖"
+            if not args.json:
+                print(result["index_check"]["message"])
+    result["audit_exit_code"] = result["exit_code"]
+    result["blocking"] = result["audit_exit_code"] == 2
+    if args.blocking_only and not result["blocking"]:
+        result["exit_code"] = 0
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
     else:

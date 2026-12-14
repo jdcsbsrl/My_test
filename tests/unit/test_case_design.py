@@ -111,6 +111,14 @@ def test_missing_rule_blocks_export_and_short_cases_export_15_columns(monkeypatc
     assert [cell.value for cell in workbook.active[1]] == list(ALL_FIELDS)
     assert workbook.active.max_row == 3
     workbook.close()
+    from modules.trae_test.utils.workspace_manager import workspace_manager
+
+    monkeypatch.setattr(workspace_manager, "workspace_dir", tmp_path / "workspace")
+    from pathlib import Path
+
+    fixed = Path(ExcelGenerator.generate_excel(result["cases"], "销售查询", requirement_id="123"))
+    assert fixed.name == "测试用例.xlsx" and fixed.parent.name == "123_销售查询"
+    assert workspace_manager.validate_file_path(str(fixed))[0]
 
 
 def test_normalized_evidence_keeps_numeric_boundaries():
@@ -126,3 +134,20 @@ def test_normalized_evidence_keeps_numeric_boundaries():
     assert [x["method"] for x in design["method_evidence"]] == ["等价类"]
     row.update(预期结果="库存为1、2", _runtime_method_evidence={"边界值": "库存为12"})
     assert not trace_design(pool, [row])["method_evidence"]
+
+
+def test_trace_preserves_declarations_and_distinguishes_separators():
+    row = dict(
+        用例步骤="点击“查询”按钮，查询、重置",
+        预期结果="显示列表",
+        _runtime_method_evidence={"场景法": "点击查询按钮", "其他": "查询重置"},
+    )
+    design = trace_design(design_scenarios("查询显示列表"), [row])
+    assert "单规则" in design["warnings"][0]
+    assert len(design["method_evidence"]) == 1
+    evidence = design["method_evidence"][0]
+    assert evidence["quote"] == "点击查询按钮" and evidence["normalized"] and "“查询”" in evidence["matched"]
+    pool = design_scenarios("查询显示列表。重置清空条件")
+    for step in ("（1）点击查询按钮", "1、点击查询按钮"):
+        assert trace_design(pool, [dict(row, 用例步骤=step)])["case_indices"]["R1"] == [1]
+    assert "R2 重置清空条件" in trace_design(pool, [row])["warnings"][0]

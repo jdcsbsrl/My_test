@@ -222,3 +222,9 @@ def test_cumulative_lookup_is_required():
     rules = AGENTS_MD.read_text(encoding="utf8")
     assert "--resume 需求ID --summary" in rules and "默认累计" in rules
     assert "主动归档" in rules
+
+
+def test_requirement_folders_and_iterations():
+    text = AGENTS_MD.read_text(encoding="utf8")
+    for term in ("workspace/需求/", "仅在用户明确要求生成时", "2026-12-02", "每 14 天"):
+        assert term in text

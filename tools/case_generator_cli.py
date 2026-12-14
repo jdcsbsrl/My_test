@@ -76,21 +76,10 @@ def generate_case(
     if registry and any(item["action"] == "review_update" for item in result["changes"]):
         print("存在同名用例变更，请使用 update 指定用例ID和变更原因；未激活新版本。")
         return 2
-    from modules.trae_test.utils.workspace_manager import workspace_manager
-
-    output_path = Path(
-        workspace_manager.generate_file_path(
-            requirement_name=f"{module_name}_{func_name}", requirement_id=requirement_id
-        )
-    )
-    if output_path.exists():
-        output_path = output_path.with_stem(f"{output_path.stem}_{uuid.uuid4().hex[:10]}")
     output = ExcelGenerator.generate_excel(
-        result["cases"],
-        requirement_name=f"{module_name}_{func_name}",
-        requirement_id=requirement_id,
-        output_path=str(output_path),
+        result["cases"], requirement_name=f"{module_name}_{func_name}", requirement_id=requirement_id
     )
+    print(f"Excel 已生成，待审核 {output}")
     service.gateway.audit(output, "all", {"block_on_fail": True})
     print(f"用例条数: {len(result['cases'])}")
     print(f"测试用例: {output}")
@@ -98,6 +87,13 @@ def generate_case(
         for case in result["cases"]:
             case_id, version = registry.save(case, requirement_id)
             print(f"已登记: {case_id} v{version}")
+    if str(requirement_id).isascii() and str(requirement_id).isdigit():
+        from tools.plan_to_html import refresh, refresh_code
+
+        code = refresh_code(refresh(PROJECT_ROOT / "workspace", str(requirement_id)))
+        if code:
+            print("用例已保存，请仅排查工作台，勿重复生成或登记", file=sys.stderr)
+        return code
     return 0
 
 
@@ -232,7 +228,7 @@ def main():
         return 0
     except Exception as exc:
         print(f"操作失败: {type(exc).__name__}: {exc}", file=sys.stderr)
-        return 1
+        return 2
 
 
 if __name__ == "__main__":

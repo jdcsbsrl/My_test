@@ -204,6 +204,9 @@ class WorkspaceManager:
         if len(parts) < 2:
             return False, f"文件必须在日期子目录下: {file_path}"
 
+        if len(parts) == 4 and parts[0] == "需求" and parts[1].isdigit() and len(parts[1]) == 4:
+            if parts[2].partition("_")[0].isdigit() and parts[3] == "测试用例.xlsx":
+                return True, ""
         date_part = parts[0]
         if not (len(date_part) == 8 and date_part.isdigit()):
             return False, f"日期目录格式不正确（应为YYYYMMDD）: {date_part}"

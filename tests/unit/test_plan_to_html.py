@@ -310,7 +310,8 @@ def test_delivery_archive_excludes_raw_fields():
     assert result["明细"][0]["结果"] == "失败" and "原始明细" not in str(result)
 
 
-def test_delivery_archive_then_restore_offline(tmp_path, monkeypatch):
+@pytest.mark.parametrize("expected", [0, 1, 2])
+def test_delivery_archive_then_restore_offline(tmp_path, monkeypatch, capsys, expected):
     import json
     import sys
     from tools import report_generator as report
@@ -347,10 +348,398 @@ def test_delivery_archive_then_restore_offline(tmp_path, monkeypatch):
     )
     path.write_text(json.dumps(data), encoding="utf8")
     monkeypatch.setattr(report, "PROJECT_ROOT", tmp_path)
+    manual = dict(data["结果"]["S1"], 方式="人工", 日期="2026-02-30", 来源="手测", 范围="入口")
+    audit = report.audit_delivery(dict(data, 结果={"S1": manual}), archive=True)
+    assert not audit.passed and "日期" in str(audit.to_dict())
     monkeypatch.setattr(sys, "argv", ["report_generator", "--check-delivery", str(path), "--archive"])
-    assert report.main() == 0
+    from tools import plan_to_html as cli, test_portfolio
+
+    monkeypatch.setattr(cli, "PROJECT_ROOT", tmp_path)
+    if expected == 0:
+        invalid = dict(data, 轮次="")
+        path.write_text(json.dumps(invalid), encoding="utf8")
+        assert report.main() == 2
+        assert not json.loads(capsys.readouterr().out)["记录已保存"]
+        assert not list(folder.parent.rglob("execution.jsonl"))
+        path.write_text(json.dumps(data), encoding="utf8")
+    with monkeypatch.context() as faults:
+        if expected == 1:
+            (tmp_path / "workspace/个人测试工作台.html").write_bytes(b"manual")
+        if expected == 2:
+
+            def crash(*args, **kwargs):
+                raise KeyError("mock template")
+
+            faults.setattr(test_portfolio, "publish_portfolio", crash)
+        assert report.main() == expected
+        output = json.loads(capsys.readouterr().out)
+        assert output["记录已保存"] and output["exit_code"] == expected
+        assert bool(output["warnings"]) == bool(expected)
+    if expected:
+        personal = tmp_path / "workspace/个人测试工作台.html"
+        if expected == 1:
+            sha = cli.space.publication_status(personal.parent, personal.name)["当前指纹"]
+            test_portfolio.publish_portfolio(personal.parent, recover=sha)
+        assert cli.main(["--resume", "12", "--refresh"]) == 0
     result = dossier(tmp_path / "workspace", "12")["测试档案"]
+    assert len(result["历史"]) == 1
     assert result["累计"]["test"]["已通过"] == ["S1"]
     assert "敏感原文" not in str(result)
     assert result["累计"]["uat"]["通过"] == 0
     assert result["新增或变更报告"] == []
+
+
+def test_fixed_workspace_history_and_iterations(tmp_path):
+    from datetime import date
+    from tools import requirement_space as space
+    from tools.plan_to_html import publish_plan
+    from tools.test_portfolio import portfolio
+
+    assert space.period(date(2026, 12, 15)) == (date(2026, 12, 2), date(2026, 12, 15))
+    assert space.period(date(2026, 12, 16)) == (date(2026, 12, 16), date(2026, 12, 29))
+    root = tmp_path / "workspace"
+    plan = tmp_path / "需求12_测试计划.md"
+    plan.write_text(SAMPLE_PLAN, encoding="utf8")
+    page = publish_plan(root, "12", "测试订单", plan)
+    assert page.exists() and (root / "个人测试工作台.html").exists()
+    assert not list(root.rglob("*.xlsx"))
+    plan.write_text(SAMPLE_PLAN.replace("按钮断言", "接口断言"), encoding="utf8")
+    assert publish_plan(root, "12", "改名", plan) == page
+    assert '"自动化复核": ["S1"]' in page.read_text(encoding="utf8")
+    assert len(list(page.parent.glob("历史版本/*/测试计划.md"))) == 1
+    dossier(root, "12", "待复测", "开发反馈")
+    row = portfolio(root, tmp_path / "none")[0]
+    row["first"] = "20261202"
+    space.classify(row, date(2026, 12, 16))
+    assert row["carry"] and row["group"] == "优先测试"
+    row["stage"] = "已发布"
+    space.classify(row, date(2026, 12, 16))
+    assert not row["carry"] and row["group"] == "历史"
+    (page.parent / "测试计划.md").write_text("手动修改", encoding="utf8")
+    with pytest.raises(ValueError, match="保留外部修改"):
+        publish_plan(root, "12", "测试订单", plan)
+
+
+def test_auto_previous_and_arg_conflict(tmp_path):
+    from tools.plan_to_html import main
+
+    old = tmp_path / "需求12A_测试计划.md"
+    new = tmp_path / "需求12A_测试计划_修订01.md"
+    old.write_text(SAMPLE_PLAN, encoding="utf8")
+    new.write_text(SAMPLE_PLAN.replace("按钮断言", "接口断言"), encoding="utf8")
+    assert '"自动化复核": ["S1"]' in build(new, tmp_path / "page.html").read_text(encoding="utf8")
+    with pytest.raises(SystemExit):
+        main(["--resume", "12", "--out", "x"])
+
+
+def test_archive_nested_manual_and_baseline(tmp_path):
+    root = tmp_path / "workspace"
+    folder = root / "20261214"
+    folder.mkdir(parents=True)
+    (folder / "需求12_测试计划.md").write_text(SAMPLE_PLAN, encoding="utf8")
+    reports = tmp_path / ".runtime/reports/registered/run"
+    reports.mkdir(parents=True)
+    for name in ("requirement_12_run.json", "req12_old.log", "req123_other.json"):
+        (reports / name).touch()
+    row = dict(
+        场景="S1",
+        结果="通过",
+        方式="用户确认",
+        摘要="已确认",
+        依据=["registered/run/requirement_12_run.json"],
+        来源="聊天",
+        日期="2026-12-14",
+        范围="入口",
+    )
+    batch = dict(需求="12", 环境=" TEST ", 时间="2026-12-14 10:00:00", 轮次="人工", 明细=[row])
+    result = dossier(root, "12", batch=batch)["测试档案"]
+    assert result["基线盘点"] == 2 and result["基线未关联"] == 1
+    assert result["累计"]["test"]["场景"]["S1"]["来源"] == "聊天"
+    with pytest.raises(PlanFormatError, match="人工"):
+        dossier(root, "12", batch=dict(batch, 轮次="其他"))
+
+
+def test_archive_rejects_missing_fields_before_print(tmp_path, monkeypatch, capsys):
+    import json
+    import sys
+    from tools import report_generator as report
+
+    path = tmp_path / "data.json"
+    data = dict(
+        环境="test",
+        角色="模拟",
+        范围="入口",
+        周期与样本="模拟",
+        验收建议="不建议通过",
+        风险="有",
+        用户待办="无",
+        数据变更与清理="只读",
+        计划={"S1": "关键"},
+        结果={"S1": dict.fromkeys(("观察 证据 " + report._DELIVERY_FIELDS["缺陷"]).split(), "说明")},
+    )
+    data["结果"]["S1"]["状态"] = "缺陷"
+    assert report.audit_delivery(data).passed
+    path.write_text(json.dumps(data), encoding="utf8")
+    monkeypatch.setattr(sys, "argv", ["report_generator", "--check-delivery", str(path), "--archive"])
+    assert report.main() == 2
+    output = json.loads(capsys.readouterr().out)
+    assert not output["passed"] and "缺陷编号" in str(output) and "归档摘要" in str(output)
+
+
+@pytest.mark.parametrize("build,review", [("A", False), ("B", True), ("", True)])
+def test_legacy_and_build_history(tmp_path, build, review):
+    import hashlib
+    import json
+    from tools import requirement_history as rh
+
+    root = tmp_path / "workspace"
+    folder = root / "20261214"
+    folder.mkdir(parents=True)
+    (folder / "需求12_测试计划.md").write_text(SAMPLE_PLAN, encoding="utf8")
+    report = tmp_path / ".runtime/reports/requirement_12_old.json"
+    report.parent.mkdir(parents=True)
+    report.touch()
+
+    def event(day, state, bug, version):
+        row = dict(场景="S1", 结果=state, 方式="自动化", 摘要="模拟", 依据=[report.name], 缺陷=bug)
+        return dict(需求="12", 环境="test", 时间=f"2026-12-{day} 09:00:00", 轮次="模拟", 构建版本=version, 明细=[row])
+
+    first = event(10, "失败", "B1", "A")
+    sig = {x["id"]: x["signature"] for x in parse_plan(SAMPLE_PLAN)["scenes"]}
+    key = hashlib.sha256(json.dumps([first, sig], sort_keys=True).encode()).hexdigest()
+    archive = dict(版本=1, 批次=first, 标识=key, 指纹=sig, 报告标记=rh.inventory(root, "12"))
+    (folder / "需求12_测试档案_01.json").write_text(json.dumps(archive), encoding="utf8")
+    saved = dossier(root, "12")["测试档案"]
+    assert not saved["新增或变更报告"] and saved["基线未关联"] == 0
+    full = event(11, "通过", "", "A")
+    full["环境"] = " TEST "
+    dossier(root, "12", batch=full)
+    assert full["环境"] == " TEST "
+    saved = dossier(root, "12", batch=event(12, "通过", "B1", build))["测试档案"]
+    assert ("S1" in saved["累计"]["test"]["待核"]) == review
+    log = next(root.rglob("execution.jsonl"))
+    rows = log.read_text(encoding="utf8").splitlines()
+    data = json.loads(rows[-1])
+    data["报告标记"] = {}
+    log.write_text(rows[0] + "\n" + json.dumps(data) + "\n", encoding="utf8")
+    assert "报告标记" in dossier(root, "12")["测试档案"]["状态"]
+
+
+def test_interrupted_publish_and_conflict(tmp_path, monkeypatch):
+    from tools import requirement_space as space
+
+    name = "需求工作台.html"
+    path = space.publish(tmp_path, name, b"old")
+    save = space._save
+
+    def crash(manifest, index):
+        if not index["_pending"]:
+            raise OSError("interrupt")
+        save(manifest, index)
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(space, "_save", crash)
+        with pytest.raises(OSError):
+            space.publish(tmp_path, name, b"new")
+    assert "中断" in space.publication_status(tmp_path, name)["状态"]
+    space.publish(tmp_path, name, b"new")
+    path.write_bytes(b"manual")
+    with pytest.raises(ValueError):
+        space.publish(tmp_path, name, b"next")
+    sha = space.publication_status(tmp_path, name)["当前指纹"]
+    space.publish(tmp_path, name, b"next", recover=sha)
+    assert any(x.read_bytes() == b"manual" for x in (tmp_path / "历史版本").rglob(name))
+
+
+def test_saved_stage_survives_refresh_conflict(tmp_path, monkeypatch):
+    from tools import plan_to_html as plan
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    src = tmp_path / "plan.md"
+    src.write_text(SAMPLE_PLAN, encoding="utf8")
+    monkeypatch.setattr(plan, "PROJECT_ROOT", tmp_path)
+    page = plan.publish_plan(root, "12", "测试", src)
+    page.write_bytes(b"manual")
+    result = dossier(root, "12", "待复测", "说明")
+    assert result["记录已保存"] and result["工作台待刷新"]
+    assert page.read_bytes() == b"manual"
+    assert len(dossier(root, "12")["阶段记录"]) == 1
+
+
+def test_sqlite_lock_is_readable(tmp_path, monkeypatch):
+    import sqlite3
+    from tools import requirement_space as space
+
+    def fail(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(sqlite3, "connect", fail)
+    with pytest.raises(ValueError):
+        with space.writer(tmp_path):
+            pytest.fail("lock not held")
+
+
+def test_doc_links_ignore_examples():
+    from tools.doc_consistency_checker import markdown_links
+
+    text = "[real](real.md#top) `[inline](fake.md)`\n~~~md\n[x](missing)\n~~~\n<!-- [x](missing) -->"
+    assert list(markdown_links(text)) == ["real.md"]
+
+
+def test_nonblocking_index_warning(monkeypatch, capsys):
+    import json
+    import sys
+    from tools import doc_consistency_checker as checker
+
+    monkeypatch.setattr(sys, "argv", ["audit", "--json", "--blocking-only", "--check-index"])
+    monkeypatch.setattr(checker.subprocess, "check_output", lambda *args, **kw: b"")
+    monkeypatch.setattr(checker.DocConsistencyChecker, "run", lambda self: dict(exit_code=1))
+    assert checker.main() == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["exit_code"] == 0 and out["audit_exit_code"] == 1
+    assert out["index_check"]["status"] == "skipped_no_staged_changes"
+
+
+@pytest.fixture
+def board_cli(tmp_path, monkeypatch):
+    from tools import plan_to_html as cli
+
+    monkeypatch.setattr(cli, "PROJECT_ROOT", tmp_path)
+    root = tmp_path / "workspace"
+    root.mkdir()
+    src = tmp_path / "plan.md"
+    src.write_text(SAMPLE_PLAN, encoding="utf8")
+    page = cli.publish_plan(root, "12", "模拟", src)
+    return cli, root, src, page
+
+
+def test_cli_files_and_recover(board_cli, capsys):
+    import json
+
+    cli, root, src, page = board_cli
+
+    def run(*args):
+        return cli.main(["--resume", "12", *args])
+
+    assert run("--check") == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert len(rows) == 5
+    assert any("测试用例.xlsx" in r["文件"] and r["状态"] == "尚未生成" for r in rows)
+    page.write_bytes(b"manual")
+    assert run("--check") == 1
+    sha = next(r["当前指纹"] for r in json.loads(capsys.readouterr().out) if r["文件"] == str(page))
+    assert run("--refresh") == 2
+    assert run("--refresh", "--recover", "wrong") == 2
+    assert page.read_bytes() == b"manual"
+    assert run("--refresh", "--recover", sha) == 0
+    assert any(p.read_bytes() == b"manual" for p in (page.parent / "历史版本").rglob(page.name))
+    assert run("--check") == 0
+    assert not dossier(root, "12")["阶段记录"]
+    (page.parent / "测试计划.md").write_bytes(b"changed")
+    assert run("--check") == 1
+    assert run("--refresh", "--recover", sha) == 2
+    assert (page.parent / "测试计划.md").read_bytes() == b"changed"
+
+
+def test_cli_saved_with_warning(board_cli, capsys):
+    import json
+
+    cli, root, src, page = board_cli
+    (root / "个人测试工作台.html").write_bytes(b"manual")
+    assert cli.main(["--plan", str(src), "--publish", "12"]) == 1
+    assert json.loads(capsys.readouterr().out)["计划已保存"]
+    assert cli.main(["--resume", "12", "--stage", "待复测", "--note", "修复"]) == 1
+    assert json.loads(capsys.readouterr().out)["记录已保存"]
+    assert len(dossier(root, "12")["阶段记录"]) == 1
+    assert cli.main(["--resume", "12", "--refresh"]) == 2
+
+
+def test_cli_internal_fault_keeps_stage(board_cli, monkeypatch, capsys):
+    from tools import test_portfolio
+
+    cli, root, src, page = board_cli
+
+    def crash(*args, **kwargs):
+        raise KeyError("template field")
+
+    monkeypatch.setattr(test_portfolio, "publish_portfolio", crash)
+    assert cli.main(["--resume", "12", "--stage", "待复测", "--note", "修复"]) == 2
+    output = capsys.readouterr()
+    assert "内部异常" in output.out and "Traceback" in output.err
+    assert len(dossier(root, "12")["阶段记录"]) == 1
+
+
+def test_cli_record_one_report_scan(board_cli, monkeypatch, capsys):
+    from pathlib import Path
+    import json
+
+    cli, root, src, page = board_cli
+    reports = root.parent / ".runtime/reports"
+    reports.mkdir(parents=True)
+
+    def batch(number):
+        report = reports / f"requirement_{number}_a.json"
+        report.touch()
+        return dict(
+            需求=number,
+            环境="test",
+            时间="2026-12-14 08:00:00",
+            轮次="模拟",
+            明细=[dict(场景="S1", 方式="自动化", 摘要="模拟", 结果="通过", 依据=[report.name])],
+        )
+
+    cli.publish_plan(root, "123", "另一个", src)
+    dossier(root, "123", batch=batch("123"))
+    path = reports.parent / "record.json"
+    path.write_text(json.dumps(batch("12")), encoding="utf8")
+    (root / "个人测试工作台.html").write_bytes(b"manual")
+    scans = []
+    original = Path.rglob
+
+    def track(self, *args, **kw):
+        if self == reports:
+            scans.append(self)
+        return original(self, *args, **kw)
+
+    monkeypatch.setattr(Path, "rglob", track)
+    assert cli.main(["--resume", "12", "--record", str(path), "--summary"]) == 1
+    assert scans == [reports]
+    data = json.loads(capsys.readouterr().out)
+    assert data["记录已保存"] and not data["新增或变更报告"]
+    (reports / "req12_new.json").touch()
+    saved = dossier(root, "12")["测试档案"]
+    assert len(saved["历史"]) == 1 and saved["新增或变更报告"] == ["req12_new.json"]
+
+
+def test_personal_check_and_recovery(board_cli, monkeypatch, capsys):
+    import sys
+    import json
+    from tools import test_portfolio as portfolio
+
+    cli, root, src, page = board_cli
+    monkeypatch.setattr(portfolio, "ROOT", root.parent)
+    personal = root / "个人测试工作台.html"
+    personal.write_bytes(b"manual")
+    monkeypatch.setattr(sys, "argv", ["portfolio", "--check"])
+    with pytest.raises(SystemExit) as exc:
+        portfolio.main()
+    assert exc.value.code == 1
+    sha = json.loads(capsys.readouterr().out)["当前指纹"]
+    monkeypatch.setattr(sys, "argv", ["portfolio", "--refresh", "--recover", sha])
+    portfolio.main()
+    assert personal.read_bytes() != b"manual"
+    assert any(p.read_bytes() == b"manual" for p in (root / "历史版本").rglob(personal.name))
+
+
+def test_case_cli_internal_failure(monkeypatch, capsys):
+    import sys
+    from tools import case_generator_cli as cases
+
+    def crash(*args, **kwargs):
+        raise RuntimeError("mock generation")
+
+    monkeypatch.setattr(cases, "generate_case", crash)
+    monkeypatch.setattr(sys, "argv", ["cases", "generate", "-m", "模拟", "-f", "查询", "--requirement", "查询订单"])
+    assert cases.main() == 2
+    assert "RuntimeError" in capsys.readouterr().err

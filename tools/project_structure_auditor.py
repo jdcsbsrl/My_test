@@ -459,6 +459,9 @@ class ProjectStructureAuditor:
             if os.path.isdir(item_path) and len(item) == 8 and item.isdigit():
                 date_dirs.append(item)
 
+        named = Path(workspace_path) / "需求"
+        if not date_dirs and named.is_dir() and any(named.glob("[0-9][0-9][0-9][0-9]/*_*")):
+            return
         if date_dirs:
             print(f"  [OK] 找到 {len(date_dirs)} 个日期目录")
             for date_dir in sorted(date_dirs, reverse=True)[:5]:

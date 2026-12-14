@@ -9,7 +9,7 @@ repos:
         stages: [pre-commit]
       - id: documentation-consistency-audit
         name: documentation consistency audit
-        entry: python tools/doc_consistency_checker.py --json
+        entry: python tools/doc_consistency_checker.py --json --check-index --blocking-only
         language: system
         pass_filenames: false
         stages: [pre-commit]

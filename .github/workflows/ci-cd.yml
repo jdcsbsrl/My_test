@@ -34,6 +34,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -54,7 +56,7 @@ jobs:
             echo "结构审核仅发现警告，继续执行 CI"
           fi
       - name: Run documentation consistency audit
-        run: python tools/doc_consistency_checker.py --json
+        run: python tools/doc_consistency_checker.py --json --check-index --checkout --blocking-only
 
   code-quality:
     name: 代码质量检查
@@ -200,6 +202,8 @@ jobs:
         run: pip install -e . "pytest>=8,<9"
       - name: Install Playwright browsers
         run: playwright install --with-deps chromium
+      - name: Check offline portfolio in Chromium
+        run: python -m pytest tests/e2e/test_portfolio_offline.py -q --tb=short --no-cov
       - name: Validate CI endpoints
         run: python tools/validate_ci_environment.py --require-ui
       - name: Run integration tests

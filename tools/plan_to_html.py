@@ -22,6 +22,10 @@ from pathlib import Path
 from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if __package__:
+    from . import requirement_space as space
+else:
+    import requirement_space as space
 STAGES = (
     "需求分析",
     "开发中",
@@ -33,6 +37,13 @@ STAGES = (
     "UAT复测中",
     "UAT通过",
     "已发布",
+    "待确认",
+    "等待提测",
+    "待修复",
+    "待复测",
+    "数据不足",
+    "暂停",
+    "已取消",
 )
 DEFAULT_TEMPLATE = (
     PROJECT_ROOT / ".agents" / "skills" / "erp-requirement-test-plan" / "references" / "plan-dashboard.html"
@@ -73,11 +84,30 @@ def personal_records(root: Path) -> dict:
     return data
 
 
-def dossier(
-    root: Path, number: str, stage: str = "", note: str = "", *, personal: bool = True, batch: dict | None = None
+def dossier(root, number, stage="", note="", *, personal=True, batch=None, index=None):
+    if not (stage or note or batch is not None):
+        return _dossier(root, number, personal=personal, index=index)
+    index = {}
+    with space.writer(root):
+        result = _dossier(root, number, stage, note, personal=personal, batch=batch, index=index)
+    if root.resolve() == (PROJECT_ROOT / "workspace").resolve():
+        result["工作台待刷新"] = refresh(root, number, index=index)
+        result["记录已保存"] = True
+    return result
+
+
+def _dossier(
+    root: Path,
+    number: str,
+    stage: str = "",
+    note: str = "",
+    *,
+    personal: bool = True,
+    batch: dict | None = None,
+    index=None,
 ) -> dict:
     """按需求精确查找交付物与阶段记录。事件只追加，不改历史计划。"""
-    if not re.fullmatch(r"[0-9]+", number):
+    if not isinstance(number, str) or not re.fullmatch(r"[0-9]+", number):
         raise PlanFormatError("请输入数字需求 ID")
     prefix = f"需求{number}"
     files = [
@@ -96,27 +126,24 @@ def dossier(
     files.sort(key=order)
     events = [p for p in files if p.name.startswith(prefix + "_阶段记录_") and p.suffix == ".md"]
     history = [p.read_text(encoding="utf-8").strip() for p in events]
-    if stage or note:
-        if stage not in STAGES or not note.strip():
-            raise PlanFormatError("记录阶段需要 --stage 和 --note，注明依据、影响和下一步")
-        event = f"## {stage}\n\n{note.strip()}"
-        if not history or history[-1] != event:
-            now = datetime.now(timezone(timedelta(hours=8)))
-            path = root / now.strftime("%Y%m%d") / f"{prefix}_阶段记录_{now:%H%M%S%f}.md"
-            if not path.resolve().is_relative_to(root.resolve()):
-                raise PlanFormatError("阶段记录路径越界")
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("x", encoding="utf-8") as out:
-                out.write(event + "\n")
-            history.append(event)
-            files.append(path)
-    plans = [p for p in files if re.search(r"_测试计划(?:_修订\d+)?\.md$", p.name)]
+    folder = space.locate(root, number)
+    if (stage or note) and (stage not in STAGES or not note.strip()):
+        raise PlanFormatError("记录阶段需要 --stage 和 --note，注明依据、影响和下一步")
+    if not folder and (stage or note or batch is not None):
+        name = next((f.stem.split("_测试计划")[0][len(prefix) :] for f in reversed(files) if "_测试计划" in f.name), "")
+        folder = space.locate(root, number, name)
+    if folder:
+        files.extend(sorted(space.inside(folder, f) for f in folder.iterdir() if f.is_file()))
+        stages = space.inside(folder, space.records(folder) / "stages.jsonl")
+        history.extend(e["内容"] for e in space.lines(stages))
+    plans = [p for p in files if p.name == "测试计划.md" or re.search(r"_测试计划(?:_修订\d+)?\.md$", p.name)]
     result = {
         "需求": number,
+        "需求目录": str(folder) if folder else None,
         "最新计划": str(plans[-1]) if plans else None,
         "阶段记录": history,
-        "关联文件": [str(p) for p in files],
     }
+    data = personal_records(root) if personal else None
     if plans:
         if __package__:
             from .requirement_history import restore
@@ -124,7 +151,7 @@ def dossier(
             from requirement_history import restore
         try:
             scenes = parse_plan(plans[-1].read_text(encoding="utf-8-sig"))["scenes"]
-            result["测试档案"] = restore(root, number, files, scenes, batch)
+            result["测试档案"] = restore(root, number, files, scenes, batch, index=index)
             if "累计" in result["测试档案"]:
                 result["测试档案"]["计划"] = plans[-1].name
         except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
@@ -134,9 +161,19 @@ def dossier(
     elif batch is not None:
         raise PlanFormatError("请先归档对应需求测试计划")
     if personal:
-        data = personal_records(root)
         result["个人记录"] = [e for e in data["events"] if e.get("id") == number]
         result["双环境快照"] = data["results"].get(number)
+    if stage or note:
+        event = f"## {stage}\n\n{note.strip()}"
+        if not history or history[-1] != event:
+            now = datetime.now(timezone(timedelta(hours=8)))
+            space.append_event(stages, {"时间": now.isoformat(), "内容": event})
+            history.append(event)
+        if stages not in files:
+            files.append(stages)
+    elif folder and stages.exists():
+        files.append(stages)
+    result["关联文件"] = [str(p) for p in files]
     return result
 
 
@@ -500,14 +537,36 @@ def build(
     if out_path.exists() or out_path.is_symlink():
         raise PlanFormatError(f"看板输出文件已存在，未覆盖：{out_path}；请使用新的修订文件名")
 
-    markdown = plan_path.read_text(encoding="utf-8")
+    plan = payload(plan_path, previous, tapd_path)
+    html = render_html(plan, template_path.read_text(encoding="utf-8"))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("x", encoding="utf-8") as output:
+        output.write(html)
+    return out_path
+
+
+def payload(plan_path, previous=None, tapd_path=None, number=None):
+    revision_match = re.search(r"_修订(\d+)$", plan_path.stem)
+    if previous is None and revision_match:
+        stem = plan_path.stem[: revision_match.start()]
+        versions = [(0, plan_path.with_name(stem + ".md"))]
+        for candidate in plan_path.parent.glob("*_修订*.md"):
+            match = re.fullmatch(re.escape(stem) + r"_修订(\d+)", candidate.stem)
+            if match:
+                versions.append((int(match.group(1)), candidate))
+        previous = next(
+            (f for n, f in sorted(versions, reverse=True) if n < int(revision_match.group(1)) and f.is_file()), None
+        )
+    markdown = plan_path.read_text(encoding="utf-8-sig")
     plan = parse_plan(markdown)
     plan["sourceName"] = plan_path.name
     id_match = re.search(r"需求(\d+)", plan_path.name)
-    plan["requirementId"] = id_match.group(1) if id_match else plan_path.stem
+    if number and id_match and number != id_match.group(1):
+        raise PlanFormatError("计划编号与归档目标不一致")
+    plan["requirementId"] = number or (id_match.group(1) if id_match else plan_path.stem)
     plan["edition"] = hashlib.sha256(markdown.encode()).hexdigest()
     if previous:
-        if not id_match or not re.match(r"需求" + id_match.group(1) + r"(?!\d)", previous.name):
+        if not number and (not id_match or not re.match(r"需求" + id_match.group(1) + r"(?!\d)", previous.name)):
             raise PlanFormatError("上版计划与当前需求编号不一致")
         old = parse_plan(previous.read_text(encoding="utf-8"))
         before = {s["id"]: s["signature"] for s in old["scenes"]}
@@ -524,7 +583,7 @@ def build(
         }
     if tapd_path:
         task_id = re.search(r"需求(\d+)", tapd_path.name)
-        if task_id and id_match and task_id.group(1) != id_match.group(1):
+        if task_id and task_id.group(1) != plan["requirementId"]:
             raise PlanFormatError("计划与 TAPD 任务需求编号不一致")
 
         def revision(path: Path) -> int:
@@ -534,11 +593,76 @@ def build(
         if revision(plan_path) != revision(tapd_path):
             raise PlanFormatError("计划与 TAPD 任务修订号不一致")
         plan["task"] = task_description(tapd_path.read_text(encoding="utf-8-sig"))
-    html = render_html(plan, template_path.read_text(encoding="utf-8"))
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("x", encoding="utf-8") as output:
-        output.write(html)
-    return out_path
+    return plan
+
+
+class RefreshFault(str):
+    """程序故障，序列化时仍兼容已有提示文本。"""
+
+
+def refresh_code(warnings):
+    if any(isinstance(w, RefreshFault) for w in warnings):
+        return 2
+    return int(bool(warnings))
+
+
+def refresh(root, number, *, recover=None, index=None):
+    import traceback
+
+    index = {} if index is None else index
+    if __package__:
+        from .test_portfolio import publish_portfolio
+    else:
+        from test_portfolio import publish_portfolio
+    warnings = []
+    try:
+        with space.writer(root):
+            archive = dossier(root, number, personal=False, index=index)
+            folder = space.locate(root, number)
+            if folder and archive["最新计划"]:
+                source = Path(archive["最新计划"])
+                versions = sorted(folder.glob("历史版本/*/测试计划.md"))
+                task = folder / "TAPD任务.md"
+                plan = payload(source, versions[-1] if versions else None, task if task.exists() else None, number)
+                plan["ledger"] = archive.get("测试档案", {})
+                plan["progress"] = archive["阶段记录"][-1:] or []
+                html = render_html(plan, DEFAULT_TEMPLATE.read_text(encoding="utf8"))
+                space.publish(folder, "需求工作台.html", html.encode(), recover=recover)
+            elif recover:
+                raise ValueError("无对应需求计划，无法恢复工作台")
+    except (OSError, ValueError) as exc:
+        warnings.append(f"需求工作台待刷新：{exc}")
+    except Exception as exc:
+        traceback.print_exc()
+        warnings.append(RefreshFault(f"需求工作台内部异常 {type(exc).__name__}，请检查错误堆栈，勿重复写入"))
+    try:
+        with space.writer(root):
+            publish_portfolio(root, index=index)
+    except (OSError, ValueError) as exc:
+        warnings.append(f"个人工作台待刷新：{exc}")
+    except Exception as exc:
+        traceback.print_exc()
+        warnings.append(RefreshFault(f"个人工作台内部异常 {type(exc).__name__}，请检查错误堆栈，勿重复写入"))
+    for message in warnings:
+        print(message, file=sys.stderr)
+    return warnings
+
+
+def publish_plan(root, number, title, source, task=None, *, notices=None):
+    with space.writer(root):
+        payload(source, None, task, number)
+        folder = space.locate(root, number, title)
+        for filename in (("测试计划.md", "TAPD任务.md") if task else ("测试计划.md",)):
+            space.check_current(folder, filename)
+        if task:
+            space.publish(folder, "TAPD任务.md", task.read_bytes())
+        space.publish(folder, "测试计划.md", source.read_bytes())
+    warnings = refresh(root, number)
+    if notices is not None:
+        notices.extend(warnings)
+    if warnings:
+        print("计划已保存，请核对工作台刷新提示", file=sys.stderr)
+    return folder / ("测试计划.md" if warnings else "需求工作台.html")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -548,16 +672,47 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--resume", help="按需求 ID 恢复项目档案")
     parser.add_argument("--record", type=Path, help="随 --resume 追加脱敏测试轮次 JSON")
     parser.add_argument("--summary", action="store_true", help="仅显示最近一轮、累计缺口和发布建议")
+    parser.add_argument("--publish", help="按需求编号发布计划和固定工作台")
+    parser.add_argument("--title", help="首次建档的需求名称")
     parser.add_argument("--stage", choices=STAGES)
     parser.add_argument("--note", help="有依据的阶段变化及遗留风险")
     parser.add_argument("--previous", type=Path, help="上版计划，用于差异分析和记录继承")
     parser.add_argument("--out", type=Path, help="输出 HTML 路径")
     parser.add_argument("--template", type=Path, default=DEFAULT_TEMPLATE, help="看板模板路径")
     parser.add_argument("--tapd", type=Path, help="同版 TAPD 任务稿，仅提取任务内容及完成标准")
+    parser.add_argument("--refresh", action="store_true", help="单独重建两级工作台，不追加业务记录，单独刷新失败返回 2")
+    parser.add_argument("--check", action="store_true", help="只读核对需求交付文件及两级工作台指纹，检查发现异常返回 1")
+    parser.add_argument("--recover", help="指定已核实的需求工作台当前指纹，先备份再刷新")
     args = parser.parse_args(argv)
+    if args.recover and not args.refresh:
+        parser.error("--recover 需要 --refresh")
+    if args.refresh or args.check:
+        if not args.resume or (args.refresh and args.check) or args.stage or args.note or args.record or args.summary:
+            parser.error("--check 或 --refresh 只与 --resume 需求编号配合使用")
 
     try:
         if args.resume:
+            if (
+                args.out
+                or args.previous
+                or args.tapd
+                or args.publish
+                or args.title
+                or args.template != DEFAULT_TEMPLATE
+            ):
+                parser.error("--resume 不能与计划输出选项一起使用")
+            if args.refresh or args.check:
+                root = PROJECT_ROOT / "workspace"
+                folder = space.locate(root, args.resume)
+                if not folder:
+                    raise PlanFormatError("未找到固定需求目录")
+                if args.check:
+                    rows = space.check_files(root, folder)
+                    print(json.dumps(rows, ensure_ascii=False))
+                    return space.check_exit(rows)
+                warnings = refresh(root, args.resume, recover=args.recover)
+                print(json.dumps({"工作台待刷新": warnings}, ensure_ascii=False))
+                return 2 if warnings else 0
             batch = None
             if args.record:
                 if (
@@ -571,12 +726,43 @@ def main(argv: list[str] | None = None) -> int:
                     parser.error("轮次必须为对象")
             result = dossier(PROJECT_ROOT / "workspace", args.resume, args.stage or "", args.note or "", batch=batch)
             if args.summary:
-                result = result.get("测试档案", {"状态": "没有计划，无法判定"})
+                result = {
+                    **result.get("测试档案", {"状态": "没有计划，无法判定"}),
+                    **{k: result[k] for k in ("记录已保存", "工作台待刷新") if k in result},
+                }
                 result.pop("历史", None)
                 for item in result.get("累计", {}).values():
                     item.pop("场景", None)
+            code = refresh_code(result.get("工作台待刷新", []))
+            if "记录已保存" in result:
+                result.update(exit_code=code, 需要重新执行测试=False)
             print(json.dumps(result, ensure_ascii=False, indent=2))
-            return 0
+            return code
+        if args.publish:
+            if (
+                args.out
+                or args.previous
+                or args.record
+                or args.summary
+                or args.stage
+                or args.note
+                or args.template != DEFAULT_TEMPLATE
+            ):
+                parser.error("--publish 只接受 --plan、--title、--tapd")
+            notices = []
+            path = publish_plan(
+                PROJECT_ROOT / "workspace", args.publish, args.title or "需求", args.plan, args.tapd, notices=notices
+            )
+            if notices:
+                print(
+                    json.dumps(
+                        dict(计划已保存=True, 路径=str(path), 工作台待刷新=notices, exit_code=refresh_code(notices)),
+                        ensure_ascii=False,
+                    )
+                )
+            else:
+                print(path)
+            return refresh_code(notices)
         if not args.out or args.stage or args.note or args.record or args.summary:
             parser.error("生成看板需 --out；阶段记录请用 --resume")
         out = build(args.plan, args.out, args.template, args.tapd, args.previous)

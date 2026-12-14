@@ -58,7 +58,7 @@ def design_prompt(query: str) -> str:
 def _normalized(text):
     # 保留负号、小数点、比较符和标识符，避免改变业务值。
     # 数字之间的分隔符不能删除，例如 1、2 不能合成 12。
-    parts = re.split(r'([“”‘’「」『』"。，、；\s]+)', str(text))
+    parts = re.split(r'([“”‘’「」『』"\s]+)', str(text))
     for i in range(1, len(parts), 2):
         neighbors = parts[i - 1][-1:] + parts[i + 1][:1]
         keep = len(neighbors) == 2 and neighbors.isascii() and neighbors.isalnum()
@@ -72,7 +72,8 @@ def _legacy_links(pool, draft):
     step, expected = (_normalized(draft.get(k, "")) for k in ("用例步骤", "预期结果"))
     if not step or not expected:
         return []
-    action = step.removeprefix("1.").removeprefix("点击").removesuffix("按钮")
+    step = re.sub(r"^(?:[（(]\d+[）)]|\d+[.、)）])", "", step)
+    action = step.removeprefix("点击").removesuffix("按钮")
     actions = {value for value in (step, action) if len(value) >= 2}
     outcomes = {expected}
     for verb in ("清空", "恢复", "关闭", "隐藏", "显示"):
@@ -95,6 +96,8 @@ def trace_design(pool: list[dict], drafts: list[dict]) -> dict:
         ids = draft.get("_runtime_scenario_ids")
         if not ids:
             ids = list(links) if len(pool) == 1 else _legacy_links(pool, draft)
+            if len(pool) == 1:
+                warnings.append(f"第{index}条按单规则默认关联 {ids[0]}，请核对操作和预期")
             if len(pool) > 1 and ids:
                 warnings.append(f"第{index}条按操作和预期补齐 {ids[0]}，请复核")
         if isinstance(ids, str):
@@ -102,7 +105,8 @@ def trace_design(pool: list[dict], drafts: list[dict]) -> dict:
         if isinstance(ids, list):
             ids = [i.strip().upper() if isinstance(i, str) else "" for i in ids]
         if not isinstance(ids, list) or not ids or any(i not in links for i in ids):
-            warnings.append(f"第{index}条规则映射未确认，不计覆盖，请按场景池补齐 _runtime_scenario_ids")
+            options = "；".join(f"{r['id']} {r['source'][:50]}" for r in pool)
+            warnings.append(f"第{index}条规则映射未确认，不计覆盖，请按场景池补齐 _runtime_scenario_ids：{options}")
         else:
             for rule_id in dict.fromkeys(ids):
                 links[rule_id].append(index)
@@ -122,7 +126,15 @@ def trace_design(pool: list[dict], drafts: list[dict]) -> dict:
             if not match:
                 warnings.append(f"第{index}条{method}佐证未核实，不计入方法覆盖")
                 continue
-            evidence.append({"case": index, "method": method, "quote": quote if quote in match else match})
+            evidence.append(
+                {
+                    "case": index,
+                    "method": method,
+                    "quote": quote,
+                    "matched": quote if quote in match else match,
+                    "normalized": quote not in match,
+                }
+            )
     for rule in pool:
         indices = links[rule["id"]]
         if not indices:

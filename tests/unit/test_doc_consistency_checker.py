@@ -160,3 +160,20 @@ def test_checker_ignores_external_version_references_in_document_body(tmp_path):
     result = DocConsistencyChecker(tmp_path).run()
 
     assert result["passed"] is True
+
+
+def test_artifact_version_contract(tmp_path):
+    write_core_docs(tmp_path)
+    path = tmp_path / "docs/PROJECT_ARTIFACT_PLACEMENT.md"
+    header = path.read_text(encoding="utf8").replace("1.0.0", "1.0.3")
+    for title, version, invalid in [
+        ("规范", "1.0", False),
+        ("规范 v1.0", "1.0", True),
+        ("规范", "0.9", True),
+        ("规范", "", False),
+    ]:
+        history = f"| v{version} | 变更 |" if version else ""
+        path.write_text(header + f"# {title}\n引用其他版本 v9.9\n{history}\n", encoding="utf8")
+        checker = DocConsistencyChecker(tmp_path)
+        checker.check_frontmatter()
+        assert any(i["type"] == "version_mismatch" for i in checker.issues) == invalid

@@ -189,6 +189,19 @@ class ExcelGenerator:
         """
         cls._validate_test_cases(test_cases, extra_fields)
 
+        if output_path is None and requirement_id and str(requirement_id).isascii() and str(requirement_id).isdigit():
+            from tools import requirement_space as space
+            from .runtime_paths import runtime_dir
+
+            root = workspace_manager.get_workspace_dir()
+            from tempfile import TemporaryDirectory
+
+            with TemporaryDirectory(dir=runtime_dir("cache"), prefix="case_export_") as temporary:
+                draft = Path(temporary) / "export.xlsx"
+                cls._generate_from_template(test_cases, draft, extra_fields, template_path=ensure_template())
+                with space.writer(root):
+                    folder = space.locate(root, str(requirement_id), requirement_name)
+                    return str(space.publish(folder, "测试用例.xlsx", draft.read_bytes()))
         if output_path is None:
             output_path = workspace_manager.generate_file_path(
                 requirement_name=requirement_name,

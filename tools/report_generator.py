@@ -288,7 +288,7 @@ _DELIVERY_FIELDS = {
 }
 
 
-def audit_delivery(data: object):
+def audit_delivery(data: object, *, archive=False):
     """检查需求交付材料的结构，不推断业务结论。"""
     from modules.trae_test.orchestrator.audit_models import AuditIssue, AuditResult
 
@@ -307,6 +307,16 @@ def audit_delivery(data: object):
         error("报告", "顶层必须是对象")
         return result
     require(data, "环境 角色 范围 周期与样本 验收建议 风险 用户待办 数据变更与清理", "报告")
+    if archive:
+        require(data, "需求 时间 轮次", "归档")
+        if not str(data.get("需求", "")).isascii() or not str(data.get("需求", "")).isdigit():
+            error("归档", "需求必须为数字字符串")
+        if str(data.get("环境", "")).strip().lower() not in {"test", "uat"}:
+            error("归档", "环境应为 test 或 uat")
+        try:
+            datetime.strptime(str(data.get("时间")), "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            error("归档", "时间应为 YYYY-MM-DD HH:MM:SS")
     plan, rows = data.get("计划"), data.get("结果")
     if not isinstance(plan, dict) or not plan or not isinstance(rows, dict):
         error("报告", "需要非空计划和结果映射")
@@ -327,6 +337,20 @@ def audit_delivery(data: object):
         if not isinstance(status, str) or status not in _DELIVERY_FIELDS:
             error(key, "缺少或不支持的状态")
             continue
+        if archive:
+            require(row, "方式 归档摘要", key)
+            if status == "缺陷":
+                require(row, "缺陷编号", key)
+            elif status != "通过":
+                require(row, "归档下一步", key)
+            if row.get("方式") in ("人工", "用户确认"):
+                require(row, "来源 日期 范围", key)
+                from tools.requirement_history import evidence_date
+
+                try:
+                    evidence_date(row.get("日期"))
+                except ValueError as exc:
+                    error(key, str(exc))
         require(row, "观察 证据 " + _DELIVERY_FIELDS[status], key)
         if status != "通过" and (advice == "建议通过" or (priority == "关键" and advice == "有条件通过")):
             error(key, "场景结论不支持该验收建议")
@@ -342,14 +366,26 @@ def _unique_fields(pairs: list) -> dict:
 
 def delivery_batch(data, path):
     """仅导出已明确映射及脱敏的字段，不复制原始样本。"""
-    if path.resolve().parent != (PROJECT_ROOT / ".runtime/reports").resolve():
+    reports = (PROJECT_ROOT / ".runtime/reports").resolve()
+    if path.is_symlink() or not path.resolve().is_relative_to(reports):
         raise ValueError("归档来源应为本地报告目录")
     batch = {key: data[key] for key in ("需求", "时间", "轮次")}
-    batch["环境"] = data["环境"].lower()
+    if data.get("构建版本"):
+        batch["构建版本"] = data["构建版本"]
+    batch["环境"] = data["环境"].strip().lower()
     batch["明细"] = []
     for key, row in data["结果"].items():
         state = {"缺陷": "失败", "验证不完整": "部分验证"}.get(row["状态"], row["状态"])
-        item = {"场景": key, "结果": state, "摘要": row["归档摘要"], "方式": row["方式"], "依据": [path.name]}
+        item = {
+            "场景": key,
+            "结果": state,
+            "摘要": row["归档摘要"],
+            "方式": row["方式"],
+            "依据": [path.resolve().relative_to(reports).as_posix()],
+        }
+        for field in ("来源", "日期", "范围", "用例"):
+            if field in row:
+                item[field] = row[field]
         if row.get("缺陷编号"):
             item["缺陷"] = row["缺陷编号"]
         if state not in ("通过", "失败"):
@@ -372,17 +408,24 @@ def main() -> int:
             data = json.loads(args.check_delivery.read_text(encoding="utf-8-sig"), object_pairs_hook=_unique_fields)
         except (OSError, ValueError) as exc:
             parser.error(f"无法读取交付明细：{exc}")
-        result = audit_delivery(data)
-        print(json.dumps(result.to_dict(), ensure_ascii=False))
+        result = audit_delivery(data, archive=args.archive)
+        code = 0
         if args.archive and result.passed:
-            from tools.plan_to_html import dossier
+            from tools.plan_to_html import dossier, refresh_code
 
             try:
                 batch = delivery_batch(data, args.check_delivery)
-                dossier(PROJECT_ROOT / "workspace", batch["需求"], batch=batch, personal=False)
+                archived = dossier(PROJECT_ROOT / "workspace", batch["需求"], batch=batch, personal=False)
+                code = refresh_code(archived.get("工作台待刷新", []))
+                for warning in archived.get("工作台待刷新", []):
+                    result.add_warning("REFRESH_PENDING", "测试记录已保存，" + warning, "工作台")
             except (KeyError, ValueError, OSError, TypeError, AttributeError) as exc:
-                parser.error(f"交付审核通过但未归档：{exc}")
-        return 0 if result.passed else 2
+                result.add_error("ARCHIVE", f"归档失败，请核实档案：{exc}", "归档")
+        output = result.to_dict()
+        if args.archive:
+            output.update(记录已保存=result.passed, exit_code=code if result.passed else 2)
+        print(json.dumps(output, ensure_ascii=False))
+        return code if result.passed else 2
     if not args.run_regression:
         parser.print_help()
         return 0
