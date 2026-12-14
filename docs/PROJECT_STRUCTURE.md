@@ -1,6 +1,6 @@
 # 项目结构说明
 
-> 版本：v2.2 · 2026-11-18
+> 版本：v2.2 · 2026-12-10
 >
 > 目录归属、文件生命周期、Git、清理和审核规则以
 > [PROJECT_ARTIFACT_PLACEMENT.md](PROJECT_ARTIFACT_PLACEMENT.md) 为准；本文只描述当前代码结构，不与行为规范重复定义规则。
@@ -80,8 +80,6 @@ modules/auto_test/
 | `report_generator.py` | 测试报告生成 |
 | `verify_knowledge_base.py` | 知识库完整性验证 |
 
-项目不提供自动清理 `workspace/` 历史测试用例的工具。
-
 ## 五、配置文件
 
 正式配置位于 `configs/`，当前常用文件包括：
@@ -100,12 +98,3 @@ configs/
 ```
 
 含真实凭据的本地配置不提交；脱敏模板使用 `.example` 命名。
-
-## 六、命名和清理说明
-
-- Python 文件使用 snake_case。
-- 最终测试用例使用 `workspace/YYYYMMDD/`，文件名应包含需求或业务用途。
-- 固定测试模板使用 `fixtures/templates/`，模板文件名由测试用例生成规范统一定义。
-- 一次性脚本放 `.runtime/scripts/`，不因包含 `temp`、`demo` 或 `test` 就自动删除正式测试代码。
-- `.runtime/` 中的报告、缓存、日志、截图和下载文件由 `clean_runtime.py` 管理。
-- `workspace/` 历史测试用例是重要知识资产，由用户自行管理，禁止自动清理。

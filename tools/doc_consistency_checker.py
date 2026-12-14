@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import subprocess
 import json
 import re
 from pathlib import Path
@@ -193,6 +194,65 @@ class DocConsistencyChecker:
                         str(path.relative_to(self.project_root)),
                     )
 
+    def check_index(self) -> None:
+        """只读取 Git 索引。工作树里存在但未暂存的文件不能满足依赖。"""
+
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=self.project_root).decode("utf-8")
+
+        refs = ".agents/skills/erp-requirement-test-plan/references/"
+        design = "modules/trae_test/utils/case_design.py"
+        plan = "tools/plan_to_html.py"
+        portfolio = "tools/test_portfolio.py"
+        dependencies = {
+            "requirement_history": ["tools/requirement_history.py", plan, "tests/unit/test_plan_to_html.py"],
+            "case_design": [design, "tests/unit/test_case_design.py"],
+            "plan_to_html": [
+                plan,
+                "tools/requirement_history.py",
+                refs + "plan-dashboard.html",
+                "tests/unit/test_plan_to_html.py",
+            ],
+            "test_portfolio": [portfolio, refs + "portfolio.html", "tests/unit/test_portfolio.py"],
+            "tapd-task-template.md": [refs + "tapd-task-template.md"],
+        }
+        try:
+            if not git("diff", "--cached", "--name-only").strip():
+                self._warning("INDEX_EMPTY", "暂存区无变更，尚不能确认本批依赖完整")
+            changes = git("diff", "--cached", "--numstat", "--no-renames", "--", "docs/*.md")
+            for line in changes.splitlines():
+                added, removed, path = line.split("\t", 2)
+                if added.isdigit() and removed.isdigit() and int(added) + int(removed) >= 20 and int(added):
+                    current = git("show", ":" + path)
+                    patch = git("diff", "--cached", "-U0", "--", path)
+                    for field in ("version:", "updated:"):
+                        if not re.search(r"^\+" + field, patch, re.M) and re.search("^" + field, current, re.M):
+                            self._warning("DOC_METADATA", f"较大改动，请复核 {field} 字段", path)
+            tracked = set(git("ls-files", "-z").split("\0"))
+            for source in (
+                "AGENTS.md",
+                "modules/trae_test/utils/case_generation_service.py",
+                "modules/trae_test/utils/rag_generation.py",
+                "tools/case_generator_cli.py",
+                "tools/report_generator.py",
+                ".agents/skills/erp-requirement-test-plan/SKILL.md",
+                plan,
+                portfolio,
+                "tests/unit/test_case_design.py",
+                "tests/unit/test_plan_to_html.py",
+                "tests/unit/test_portfolio.py",
+            ):
+                if source not in tracked:
+                    continue
+                text = git("show", ":" + source)
+                for marker, paths in dependencies.items():
+                    if marker in text or source in paths:
+                        for path in paths:
+                            if path not in tracked:
+                                self._issue("INDEX_DEPENDENCY", f"暂存区缺少 {path}", source)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            self._issue("INDEX_UNAVAILABLE", str(exc))
+
     def run(self) -> dict[str, object]:
         content = self._read_agents()
         self.check_route_closure(content)
@@ -220,8 +280,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="检查 AGENTS.md 与专项文档、代码入口的一致性")
     parser.add_argument("--root", type=Path, default=None, help="项目根目录")
     parser.add_argument("--json", action="store_true", help="仅输出机器可读 JSON")
+    parser.add_argument("--check-index", action="store_true", help="额外核对用例和工作台提交依赖")
     args = parser.parse_args()
-    result = DocConsistencyChecker(args.root).run()
+    checker = DocConsistencyChecker(args.root)
+    if args.check_index:
+        checker.check_index()
+    result = checker.run()
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
     else:

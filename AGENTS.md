@@ -1,50 +1,45 @@
 # Test ERP Agent Workspace Index
 
-> 本文件是项目 Agent 的控制面和启动入口，不是项目手册。
-> 它只定义任务路由、入口索引和不可绕过的红线；具体实践必须阅读对应专项规范。
+HarnessEngineer · 项目执行规则
 
-## 1. 强制启动协议
+## 1. 先确认边界
+只读确认项目根目录并读取本文件，记录 Git 状态。此前不得修改、删除、移动、测试、提交或推送。按第 3 节选择所有相关路线，先读对应规范。任何文件或运行产物操作先读 [产物规范](docs/PROJECT_ARTIFACT_PLACEMENT.md)。
+系统与平台等上级要求优先，其次是用户当前明确指令、本文件、专项规范、实现与默认行为。冲突时先说明影响，仅暂停受阻部分。
 
-每次开始项目操作前，必须确认项目根目录并读取本文件。未读取前，不得执行项目文件修改、删除、移动、测试、提交或推送操作。
-
-执行顺序固定为：
-
-```text
-读取 AGENTS.md → 识别任务类型 → 读取专项规范 → 执行任务 → 测试与审核 → 检查 Git 变更 → 汇报影响
-```
-
-涉及新增、生成、移动、删除或整理项目文件和运行产物时，必须先读取 [项目文件与产物管理行为规范](docs/PROJECT_ARTIFACT_PLACEMENT.md)。
-
-## 2. 规则优先级
-
-```text
-系统规则 / 平台安全规则
-    > 用户当前明确要求
-    > AGENTS.md
-    > 专项规范
-    > 代码与测试实现
-    > 默认 Agent 行为
-```
-
-系统安全规则不可被项目文档覆盖。发生冲突时必须停止受影响的操作，向用户说明冲突和影响；用户明确要求与项目规范冲突时，按用户要求执行前必须说明风险和影响。
-
-## 3. 核心红线
+## 2. 判断动作是否获准
 
 1. **环境红线**：常规自动化测试仅允许在 UAT/内网测试环境执行（项目配置标识：`test`、`uat`）。生产环境默认禁止测试；只有用户在当前任务中明确要求时，才可按其指定范围处理。现有正式回归入口不支持 `prod`，完整边界见 [PROJECT_RULES.md](docs/PROJECT_RULES.md)。
-2. **授权红线**：每次测试执行需用户明确批准；`--execute` 只是命令执行开关，不替代用户授权。未经用户明确授权，不得擅自提交、推送、删除或覆盖用户已有改动。
+2. **授权红线**：每次测试执行需用户明确批准。用户已长期授权本项目本地单元测试、静态审核及离线浏览器交互验证，限本地模拟数据，不重复询问。该授权不含真实 ERP、TAPD、外部服务、共享数据读写或用户浏览器会话；`--execute` 只是命令执行开关，不替代用户授权。未经用户明确授权，不得擅自提交、推送、删除或覆盖用户已有改动。
 3. **数据红线**：必须通过 `KnowledgeRetriever` API 访问知识库，禁止直接按文件路径读取原始JSON。
 4. **目录红线**：临时缓存、日志、报告、下载文件和脚本进入 `.runtime/`；最终测试用例和交付文件进入 `workspace/YYYYMMDD/`。
 5. **历史红线**：workspace 下的历史测试用例和交付记录永久保留，任何自动清理工具不得触碰。
 6. **审核红线**：所有任务交付前必须经过适用的测试、结构审核和 AuditAgent 审核。
 7. **保护红线**：执行前后必须核对 Git 状态，不得覆盖、回滚或删除用户未提交的改动。
+- 只读定位可继续。测试前核对本次授权、目标环境、角色和数据范围。缺授权时列明拟执行项，继续静态核查。不得自行提交、推送、删除、恢复或重置。
+- 需求原文、用户补充、实现观察和待确认项分开记录。保留原编号及缺号。业务预期不明先确认。开发完成、结构审核通过、UAT 验收通过分别记录。缺数据标记未验证。
+- 知识库巡检只写规定报告。修复或重建索引需要单独授权。导航归属以检索 API 返回的路由契约为准。
 
-## 4. 任务路由
+### 需求生命周期
+
+- 黑盒测试为主。收到新需求、补充、修复、部署、继续或复测指令，先用 `python tools/plan_to_html.py --resume 需求ID` 恢复档案，再按 [需求技能](.agents/skills/erp-requirement-test-plan/SKILL.md) 主动增量维护，不等用户提醒重写。仅进度变化追加阶段记录，不重复生成全套文件。无变化不写。
+- 用户另行长期授权新需求调查时在 test 使用项目既有获准角色，只读查看相关旧页面、字段和必要样本。先核实环境，最小采集并脱敏。仅限业务调查，不扩展到 UAT、生产、其他角色、写入、触发业务或真实测试执行。开发完成不代表部署。
+- test 完整测试 → 确认通过 → UAT 部署后精简复测 → 给出发布建议。两个环境的样本、结论独立。仅凭进度通知不得启动真实测试或发布。已授权的当前测试请求按范围执行。
+
+- 先评审再设计。按 [需求技能](.agents/skills/erp-requirement-test-plan/SKILL.md) 区分影响判定、设计风险和自行验证。跨需求进度使用 [个人测试工作台](tools/test_portfolio.py)，复用前核实环境、样本、权限及有效期。发布前对照最新规则、缺陷回归和 UAT 记录，缺证据不推定通过。
+
+### 自动化测试强制规则
+
+- 主动探索。明确要求在 test/uat 执行 UI 自动化即授权本次指定范围的只读验证。先复用框架、回归和页面对象，缺实现时在授权范围内采集 ERP 页面、补充脚本。额外权限主动申请，只暂停受影响项。首次无样本、缺脚本或单一接口受限不能直接判阻断。
+- 按风险选择快速验证、标准验证、深度验证或专项排查，仅升级受影响项。关键风险或有价值的新线索继续排查。按软时间预算复评，低收益探索可收束，记录已查路径、证据缺口与影响，不得据此判通过或阻断。继续其他独立项。
+- 测试交付质量。逐项对照原需求及证据。缺陷给复现步骤、实际结果、预期结果及依据，数据不足给具体补充步骤、字段和数量。按需交付，简单任务可直接聊天汇报，说明结论、遗留风险和必要待办。仅交付完整结构化验收明细时按 [专项流程](docs/AUTO_TEST_WORKFLOW.md) 执行 `--check-delivery`，审核通过不代表业务通过。
+
+## 3. 任务路由
 
 | 任务类型 | 必读专项规范 | 代码/工具入口 | 验证入口 |
 |---|---|---|---|
 | 需求分析与测试计划 | [erp-requirement-test-plan](.agents/skills/erp-requirement-test-plan/SKILL.md)、[TRAE_TEST_WORKFLOW.md](docs/TRAE_TEST_WORKFLOW.md)、[KNOWLEDGE_BASE_RETRIEVER.md](docs/KNOWLEDGE_BASE_RETRIEVER.md)、[PROJECT_ARTIFACT_PLACEMENT.md](docs/PROJECT_ARTIFACT_PLACEMENT.md) | `KnowledgeRetriever`、`AuditAgent.audit_test_plan()` | 测试计划审核与用户审阅 |
 | 测试用例生成 | [TRAE_TEST_WORKFLOW.md](docs/TRAE_TEST_WORKFLOW.md) | `case_generation_service.py`、`case_generator_cli.py` | 测试用例测试与人工审核 |
-| 自动化测试执行 | [AUTO_TEST_WORKFLOW.md](docs/AUTO_TEST_WORKFLOW.md) | `run_regression.py`、`auto_test/` | 目标测试与报告 |
+| 自动化测试执行 | [AUTO_TEST_WORKFLOW.md](docs/AUTO_TEST_WORKFLOW.md) | [run_regression.py](tools/run_regression.py)、`auto_test/` | 目标测试与报告 |
 | 知识库检索 | [KNOWLEDGE_BASE_RETRIEVER.md](docs/KNOWLEDGE_BASE_RETRIEVER.md) | `KnowledgeRetriever` | 检索 API 测试 |
 | 知识库更新 | [KNOWLEDGE_BASE_UPDATE_WORKFLOW.md](docs/KNOWLEDGE_BASE_UPDATE_WORKFLOW.md) | `tools/kb_manager.py` | lint / scan / validate |
 | 文件与产物管理 | [PROJECT_ARTIFACT_PLACEMENT.md](docs/PROJECT_ARTIFACT_PLACEMENT.md) | `runtime_paths.py`、`clean_runtime.py` | 结构审计与产物测试 |
@@ -52,72 +47,24 @@
 | 文档维护 | 本文件、[PROJECT_ARTIFACT_PLACEMENT.md](docs/PROJECT_ARTIFACT_PLACEMENT.md) | `doc_consistency_checker.py` | 契约测试与文档一致性检查 |
 | 环境配置 | [VIRTUAL_ENV.md](docs/VIRTUAL_ENV.md) | `configs/`、环境管理代码 | 配置检查与目标测试 |
 
-## 5. 知识库访问索引
+## 4. 必要入口与例外
 
-| 索引项 | 位置 | 用途 |
-|---|---|---|
-| 本地知识库使用指南 | [LOCAL_KNOWLEDGE_BASE_GUIDE.md](docs/LOCAL_KNOWLEDGE_BASE_GUIDE.md) | 目录、隐私边界和格式 |
-| 检索使用指南 | [KNOWLEDGE_BASE_RETRIEVER.md](docs/KNOWLEDGE_BASE_RETRIEVER.md) | API、上下文窗口和检索边界 |
-| 更新工作流 | [KNOWLEDGE_BASE_UPDATE_WORKFLOW.md](docs/KNOWLEDGE_BASE_UPDATE_WORKFLOW.md) | lint、迁移、处理和验证 |
-| 管理工具 | [kb_manager.py](tools/kb_manager.py) | 知识库生命周期操作 |
-| 检索 API | [knowledge_retriever.py](modules/trae_test/utils/knowledge_retriever.py) | Agent 唯一访问入口 |
-| 索引构建器 | [index_builder_v3.py](modules/trae_test/utils/index_builder_v3.py) | 维护 v3 索引 |
-
-**知识库 API 版本**: 3.0.0  
-**架构**: HarnessEngineer  
-**最近审查时间**: 2026-08-18
+- [索引构建器](modules/trae_test/utils/index_builder_v3.py) 维护 v3 索引。
+- **知识库 API 版本**: 3.0.0，独立于检索文档修订版本。
 
 知识库文件数量以 registry/API 为准，关键词数量以索引元数据为准。业务文件列表必须动态获取，例如 `r.get_index()` 或 `r.list_available_files()`；不得在 Agent 指令中硬编码具体文件清单。
-
-## 6. 任务与代码入口
-
-### 需求分析与测试计划
-
-- [.agents/skills/erp-requirement-test-plan/SKILL.md](.agents/skills/erp-requirement-test-plan/SKILL.md)：接收原始需求文字/图片，生成并归档独立的 Markdown 测试计划；不替代正式 15 字段用例。
-- [.agents/skills/erp-requirement-test-plan/references/test-plan-template.md](.agents/skills/erp-requirement-test-plan/references/test-plan-template.md)：计划矩阵和覆盖自查模板。
+- [.agents/skills/erp-requirement-test-plan/references/tapd-task-template.md](.agents/skills/erp-requirement-test-plan/references/tapd-task-template.md)：TAPD 任务填报稿模板（任务描述、工时拆解、时间与完成标准）；只产出文本，不创建 TAPD 记录。
+- [plan_to_html.py](tools/plan_to_html.py)：把计划 Markdown 渲染成单文件 HTML 工作台，可用 `--tapd` 附同版任务描述。聊天先讲业务变化、例子和测试重点，不重复全文；Markdown 仍是唯一审核对象，生成失败说明计划结构不符合模板。
 - 测试计划审核使用 `AuditAgent.audit_test_plan()`；正式用例仍使用 `AuditAgent.audit_test_cases()` 和统一 Excel 链路。
-
-### 测试用例生成
-
-- [case_generation_service.py](modules/trae_test/utils/case_generation_service.py)：正式需求到用例生成服务。
-- [test_case_generator.py](modules/trae_test/utils/test_case_generator.py)：历史低层生成器，仅保留兼容和评估调用。
-- [test_case_strategy.py](modules/trae_test/utils/test_case_strategy.py)：评分、优化和 `TestCaseRegenerationLoop`。
-- [excel_generator.py](modules/trae_test/utils/excel_generator.py)：统一 Excel 生成。
-- [case_generator_cli.py](tools/case_generator_cli.py)：命令行入口。
-
-### 自动化测试与报告
-
 - UI 自动化优先复用项目框架，浏览器选择遵循用户明确要求；执行与登录排查按 [AUTO_TEST_WORKFLOW.md](docs/AUTO_TEST_WORKFLOW.md) 进行。
-- [AUTO_TEST_WORKFLOW.md](docs/AUTO_TEST_WORKFLOW.md)：执行流程和数据生命周期。
-- [SALES_VOLUME_REGRESSION_1003420.md](docs/SALES_VOLUME_REGRESSION_1003420.md)：商品销量报表回归的范围、角色矩阵与 slow 用例。
 - [__main__.py](modules/auto_test/__main__.py)：auto_test 模块原生排序审计入口；排序逻辑、测试和报告由模块维护。
-- [run_regression.py](tools/run_regression.py)：回归测试入口。
 - [report_generator.py](tools/report_generator.py)：`TestReportGenerator`，使用 `--help` 查看参数。
-- [runtime_paths.py](modules/trae_test/utils/runtime_paths.py)：统一运行时路径 API。
-
-### 审核与编排
-
-- [audit_agent_enhanced.py](modules/trae_test/orchestrator/audit_agent_enhanced.py)：`AuditAgent` 阻塞式审核入口。
-- [audit_models.py](modules/trae_test/orchestrator/audit_models.py)：`AuditResult` / `AuditIssue` 结果契约。
-- [agent_orchestrator.py](modules/trae_test/orchestrator/agent_orchestrator.py)：通用审核工作流兼容层；测试用例生成不再从此处进入。
-
-## 7. 文件、产物与 workspace 索引
-
-详细规则唯一来源为 [PROJECT_ARTIFACT_PLACEMENT.md](docs/PROJECT_ARTIFACT_PLACEMENT.md)。
-
-- `.runtime/`：缓存、下载、日志、报告、脚本、上传和构建临时产物。
-- `.agents/skills/`：Codex 项目级 Skill 和参考模板，纳入 Git；其他 `.agents/` 本地运行内容仍忽略。
-- `workspace/YYYYMMDD/`：最终测试用例和交付文件；历史内容不自动清理。
 - `data/private/`：本地真实敏感数据；只保留脱敏样例或骨架文件。
-- `assets/knowledge_base/`：本地业务知识库，默认不进入 Git。
-- `fixtures/`：代码引用的不可变脱敏样本和模板。
 - `data/`：可变、按场景切换的脱敏输入数据；真实数据放 `data/private/`。
-
 运行时目录由 `runtime_dir()` 管理，允许的 kind 由 `RUNTIME_KINDS` 固定。`tools/clean_runtime.py` 只清理 `.runtime/`；项目不提供 workspace 自动清理工具。
+重复件、零字节或锁文件样本、历史报告和非权威知识副本不得自动清理；是否删除按用户明确授权的范围执行。
 
-重复件、零字节或锁文件样本、历史报告和非权威知识副本只登记不删改，清单见 [HISTORICAL_ARTIFACTS.md](docs/HISTORICAL_ARTIFACTS.md)。
-
-## 8. 测试、审核与 CI
+## 5. 测试、审核与 CI
 
 完成任务后按范围执行：
 
@@ -130,35 +77,18 @@
 
 审核结果复用 `AuditResult.to_dict()`，不创建平行结果格式。审核退出码统一为：`0` 通过、`1` 警告、`2` 阻断。独立 CI 结构审核 job 不依赖允许失败的代码质量 job。
 
-本地 pre-commit 对任何非零退出码均阻断提交，这是预期行为；CI 对退出码 `1` 记录警告，对退出码 `2` 阻断合并。pytest 核心/P0 用例跳过时使用退出码 `2`；仅包含非核心可选用例的全跳过 shard 保留不完整标记但不强制退出码 `2`。
+本地 pre-commit 对任何非零退出码均阻断提交，这是预期行为；仅结构审核 CI 对退出码 `1` 记录警告，对退出码 `2` 阻断合并。pytest 核心/P0 用例跳过时使用退出码 `2`；仅包含非核心可选用例的全跳过 shard 保留不完整标记但不强制退出码 `2`。
 
-## 9. Git 与交付
+## 6. Git 与交付
 
 - 修改前保存 Git 状态快照，完成后与快照逐项对照。
 - 只处理用户当前授权范围，不擅自扩大文件范围。
 - AGENTS.md 与 `test_agents_md_contract.py` 的契约变更必须在同一修改批次完成，不允许产生不匹配的中间状态。
-- 提交和推送必须获得用户明确授权。
+- 文档合并、删除前核对独有规则、操作限制、历史经验及接管位置，检查引用和测试，未接管先保留。实质变更同步版本和日期。
+- 提交前执行 python tools/doc_consistency_checker.py --check-index 对照暂存区检查依赖，按任务范围核实新增模块、模板与测试。提交和推送必须获得用户明确授权。
 - 最终汇报必须说明修改内容、功能影响、Agent 行为影响、目录/产物影响、测试结果、审核结果和未解决风险。
 
-## 10. 项目索引
+### 测试结果咨询和归档（强制）
 
-| 类别 | 入口 |
-|---|---|
-| 项目说明 | [README.md](README.md) |
-| 架构设计 | [ARCHITECTURE.md](docs/ARCHITECTURE.md) |
-| 项目结构 | [PROJECT_STRUCTURE.md](docs/PROJECT_STRUCTURE.md) |
-| 整体工作流 | [WORKFLOW.md](docs/WORKFLOW.md) |
-| 审核规则 | [AGENT_RULES.md](docs/AGENT_RULES.md) |
-| 环境与安全规则 | [PROJECT_RULES.md](docs/PROJECT_RULES.md) |
-| 文件与产物规则 | [PROJECT_ARTIFACT_PLACEMENT.md](docs/PROJECT_ARTIFACT_PLACEMENT.md) |
-| 历史资料登记 | [HISTORICAL_ARTIFACTS.md](docs/HISTORICAL_ARTIFACTS.md) |
-| 结构审核 | [project_structure_auditor.py](tools/project_structure_auditor.py) |
-| 文档一致性审核 | [doc_consistency_checker.py](tools/doc_consistency_checker.py) |
-
-## 11. 完整索引
-
-- Agent 配置索引：通用规则见 [AGENT_RULES.md](docs/AGENT_RULES.md)。
-- 项目级需求测试计划 Skill：见 [.agents/skills/erp-requirement-test-plan/SKILL.md](.agents/skills/erp-requirement-test-plan/SKILL.md)。
-- 知识库全局索引：`assets/knowledge_base/index/global/`。
-- 逐文件索引：`assets/knowledge_base/index/files/`。
-- 向量索引：`assets/knowledge_base/index/vector/`。
+- 询问测过什么、是否全面、遗留问题、是否重测或能否上线，先按需求 ID 执行 python tools/plan_to_html.py --resume 需求ID --summary。未指明本轮时默认累计。用户提醒用于定位证据，不能直接改判。ID 不明先从现有计划、工作台和关联报告定位。
+- 按 [累计测试规则](docs/AUTO_TEST_WORKFLOW.md) 在每轮测试及缺陷复测结束后主动归档，核实增量变化。区分原计划、本轮、累计、缺陷、人工确认、TEST、UAT 及发布建议。跨对话同样执行，用户无需维护。

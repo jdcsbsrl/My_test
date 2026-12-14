@@ -48,6 +48,7 @@ Agents must access business knowledge through `KnowledgeRetriever`; do not read 
 
 ## Documentation
 
+- [Usage examples](docs/USAGE_EXAMPLES.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Workflow](docs/WORKFLOW.md)
 - [Test-case workflow](docs/TRAE_TEST_WORKFLOW.md)

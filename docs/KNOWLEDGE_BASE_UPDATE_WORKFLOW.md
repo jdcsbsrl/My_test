@@ -1,8 +1,8 @@
 ---
 title: 知识库更新工作流程规范
 purpose: 知识库 lint、迁移、处理、扫描和验证
-version: 3.0.0
-updated: 2026-08-18
+version: 3.2.0
+updated: 2026-12-14
 authority: 专项规范
 ---
 
@@ -142,9 +142,3 @@ python tools/kb_health_check.py --include-dedupe --write-report
 门禁始终只读，不写入知识源、注册表或索引。退出码约定为：`0` 表示无发现；`1` 表示有待处理文件或重复/相似候选，需要人工复核；`2` 表示健康检查、索引一致性、去重读取或报告写入失败。启用 `--write-report` 时，报告写入 `.runtime/reports/knowledge_base/`，不会触碰 `workspace/` 和 `assets/knowledge_base/`。
 
 本项目只提供门禁脚本，不自动创建 Windows Task Scheduler、Cron 或 Codex Automation。调度频率、执行账号、通知策略和报告保留期必须由项目负责人明确配置；调度器应根据退出码处理告警和阻断。
-
----
-
-**文档版本**: v3.2.0  
-**最近更新**: 2026-07-27  
-**适用范围**: test_erp 项目本地知识库更新操作

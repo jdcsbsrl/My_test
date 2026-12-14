@@ -1,8 +1,8 @@
 ---
 title: 项目文件与产物管理行为规范
 purpose: 项目目录、运行时产物、workspace、Git 和清理边界
-version: 2.3.0
-updated: 2026-11-18
+version: 2.5.0
+updated: 2026-12-14
 authority: 项目强制规范
 ---
 
@@ -28,6 +28,7 @@ modules/ tests/ tools/ workspace/ .runtime/ .venv/ browsers/
 | 目录 | 职责 |
 |---|---|
 | `.github/` | CI/CD 工作流 |
+| .vscode/settings.json | 仅限 Git 忽略的本地编辑器配置，不放脚本或业务数据 |
 | `.agents/` | Codex 项目级 Skill 放入 `skills/`；仅 `skills/` 内容纳入 Git，其他本地 Agent 运行内容仍忽略 |
 | `assets/` | 本地知识库和固定资源；真实知识库不提交 |
 | `configs/` | 正式配置和脱敏配置模板 |
@@ -83,6 +84,7 @@ cache downloads logs reports scripts sheet_build uploads
 | `setup.cfg` | setuptools | 将 egg-info 构建元数据输出到 `.runtime/` | 是 | 否 |
 | `pytest.ini` | pytest | 测试配置 | 是 | 否 |
 | `.env.example` | dotenv | 脱敏环境变量模板 | 否 | 否 |
+| `skills-lock.json` | skills CLI | 锁定项目级 Skill 的来源、版本和内容哈希，供检查与更新使用 | 否 | 否 |
 
 ## 11. 命名规则
 
@@ -123,3 +125,13 @@ cache downloads logs reports scripts sheet_build uploads
 | v2.1 | 补齐实际目录、模块测试、私有数据、`.keep`、CI、例外登记和清理规则 |
 | v2.2 | 补齐遗留临时目录模式，增加显式近期遗留清理和权限/链接安全处理 |
 | v2.3 | 登记 Codex 项目级 Skill 目录；允许 Markdown 测试计划作为独立 workspace 交付并保留修订历史 |
+| v2.4 | 登记本地编辑器配置，补充历史资料和配置接管说明 |
+| v2.5 | 增加按轮保留的脱敏需求测试档案 |
+
+## 历史资料和配置接管
+
+历史重复工作簿、库存 SKU 导入失败样本、损坏及锁文件、历史报告和知识副本原位保留，不能自动覆盖或作为当前验收依据。知识来源见 [检索边界](KNOWLEDGE_BASE_RETRIEVER.md)。本地账号、Customer OpenAPI 单账号和多账号配置见 [配置说明](../configs/README.md)。权限矩阵、客户接口及订单筛选脱敏输入放 data/yaml/，环境与白名单由 modules/auto_test/core/environment.py 校验，配置由 config_manager.py 加载。
+
+## 持久测试档案
+
+workspace/YYYYMMDD/需求编号_测试档案_时间_指纹.json 按轮只追加脱敏事实和报告标记，永久保留。来源报告与批次输入放 .runtime/，不复制原始业务明细。计划、看板和手工快照独立保留。

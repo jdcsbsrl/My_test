@@ -177,3 +177,15 @@ def test_exit_codes_distinguish_pass_warning_and_blocking(tmp_path):
     assert auditor.exit_code() == 1
     auditor.issues.append({"type": "issue"})
     assert auditor.exit_code() == 2
+
+
+def test_editor_settings_exception_is_limited(tmp_path):
+    editor = tmp_path / ".vscode"
+    editor.mkdir()
+    (editor / "settings.json").write_text("{}", encoding="utf8")
+    auditor = auditor_for(tmp_path)
+    auditor._check_root_directories()
+    assert not auditor.issues
+    (editor / "unexpected.txt").touch()
+    auditor._check_root_directories()
+    assert auditor.issues

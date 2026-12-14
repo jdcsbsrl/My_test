@@ -182,7 +182,15 @@ class ProjectStructureAuditor:
             if not path.is_dir() or path.name in self.ALLOWED_ROOT_DIRS | self.EXTERNAL_ROOT_DIRS:
                 continue
             try:
-                has_content = next(path.iterdir(), None) is not None
+                has_content = any(
+                    not (
+                        path.name == ".vscode"
+                        and item.name == "settings.json"
+                        and item.is_file()
+                        and not item.is_symlink()
+                    )
+                    for item in path.iterdir()
+                )
             except OSError as exc:
                 self.warnings.append(
                     {

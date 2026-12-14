@@ -27,9 +27,9 @@ def test_quality_document_contract_requires_business_and_page_object_detail():
 
     for fragment in (
         "业务知识和页面对象分点描述",
-        "前置条件至少 2 个分点",
-        "执行步骤至少 3 个分点",
-        "预期结果至少 2 个分点",
+        "前置条件无特殊依赖时留空",
+        "执行步骤至少 1 个明确操作",
+        "预期结果至少 1 个可观察结果",
         "页面对象、动作",
         "覆盖矩阵",
         "AuditAgent",
@@ -59,3 +59,61 @@ def test_test_plan_is_a_non_case_markdown_deliverable():
     assert "AuditAgent.audit_test_plan()" in agent_rules
     assert "AuditAgent.audit_test_cases()" in agent_rules
     assert "Markdown 测试计划" in agent_rules
+
+
+def test_index_requires_dependencies_even_when_present_locally(monkeypatch, tmp_path):
+    from tools.doc_consistency_checker import DocConsistencyChecker
+
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools/plan_to_html.py").touch()
+
+    def index(cmd, cwd):
+        if "--numstat" in cmd:
+            return b""
+        return b"AGENTS.md" if cmd[1] in ("diff", "ls-files") else b"tools/plan_to_html.py"
+
+    monkeypatch.setattr("tools.doc_consistency_checker.subprocess.check_output", index)
+    checker = DocConsistencyChecker(tmp_path)
+    checker.check_index()
+    assert checker.exit_code() == 2
+    assert any("tools/plan_to_html.py" in issue["message"] for issue in checker.issues)
+
+
+def test_specialized_rules_survive_document_merges():
+    from pathlib import Path
+
+    docs = Path(__file__).resolve().parents[2] / "docs"
+    auto = (docs / "AUTO_TEST_WORKFLOW.md").read_text(encoding="utf8")
+    for term in (
+        "1003062",
+        "1003531",
+        "1004106",
+        "1004021",
+        "collation",
+        "test-attempts.jsonl",
+        "test-summary.json",
+        "-m smoke",
+        "-m core",
+    ):
+        assert term in auto
+    weekly = (docs / "WEEKLY_BUSINESS_REPORT_AUTOMATION_1003838.md").read_text(encoding="utf8")
+    assert "ROUND_HALF_UP" in weekly and "paidButNotReceive - balanceAmount" in weekly
+
+
+def test_large_staged_document_change_prompts_date_review(monkeypatch, tmp_path):
+    from tools.doc_consistency_checker import DocConsistencyChecker
+
+    def index(cmd, cwd):
+        if "--numstat" in cmd:
+            return b"15\t8\tdocs/demo.md"
+        if cmd[1] == "show":
+            return b"version: 1.1\nupdated: 2026-01-01"
+        if "-U0" in cmd:
+            return b"+version: 1.1"
+        return b"docs/demo.md"
+
+    monkeypatch.setattr("tools.doc_consistency_checker.subprocess.check_output", index)
+    checker = DocConsistencyChecker(tmp_path)
+    checker.check_index()
+    assert checker.exit_code() == 1
+    assert len(checker.warnings) == 1 and "updated" in checker.warnings[0]["message"]
