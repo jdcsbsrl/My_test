@@ -135,7 +135,7 @@ def test_empty_transient_result_is_valid_but_has_no_rows_to_verify():
 
 
 def test_transient_status_rows_are_valid_when_all_match():
-    result = query_status(_Client([([{"deliveryStatus": "10"}], 1)]), "交运中", "10", 500, 1)
+    result = query_status(_Client([([{"orderNo": "SO1", "deliveryStatus": "10"}], 1)]), "交运中", "10", 500, 1)
     assert result["status"] == "PASS"
     assert result["row_status_verified"] is True
 

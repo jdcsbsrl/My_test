@@ -46,6 +46,17 @@ def test_procurement_source_data(request, api_base_url, report_query, report_win
     )
     source_store_ids = _order_source_store_scope(orders)
     assert source_store_ids, "INCOMPLETE: order source sample has no store IDs for matching report scope"
+    _assert_inventory_matches_report(administrator_client, api_base_url, report_query, window, [])
+
+    def administrator_report_query(endpoint, payload):
+        response = administrator_client.post(
+            api_base_url.rstrip("/") + "/oms-admin/sales/report/" + endpoint,
+            json=payload,
+            timeout=(10, 180),
+        )
+        response.raise_for_status()
+        return response.json()
+
     _assert_sku_sales_match_order_source(
         report_query,
         window,
@@ -54,8 +65,9 @@ def test_procurement_source_data(request, api_base_url, report_query, report_win
         details,
         administrator_client,
         api_base_url,
+        source_scope_verified=False,
+        reference_report_query=administrator_report_query,
     )
-    _assert_inventory_matches_report(administrator_client, api_base_url, report_query, window, [])
 
 
 def _find_daily_order_sample(end_time, fetch_order_data, days=30):
@@ -285,7 +297,7 @@ def administrator_client(browser):
         attempts = []
         while True:
             captured.clear()
-            login_succeeded = LoginPage(page).login(username, password)
+            login_succeeded = LoginPage(page, role="admin").login(username, password)
             body = captured.get("body") or {}
             token_data = body.get("data")
             if not isinstance(token_data, dict):

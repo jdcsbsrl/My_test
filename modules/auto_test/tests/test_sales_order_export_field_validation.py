@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import re
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +28,9 @@ SENSITIVE_KEY_RE = re.compile(
 SENSITIVE_VALUE_RE = re.compile(
     r"(?:Bearer\s+\S+|shpat_[A-Za-z0-9_-]+|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)"
 )
-REPORT_DIR = Path(".runtime/reports") / f"sales_order_export_field_validation_{time.strftime('%Y%m%d_%H%M%S')}"
+REPORT_DIR = Path(".runtime/reports") / (
+    f"sales_order_export_field_validation_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:12]}"
+)
 BASELINE_PATH = Path(".runtime/reports/sales_order_export_baseline.local.json")
 
 
@@ -135,7 +139,8 @@ def _download_export(page: Page, payload: dict[str, Any], target: Path) -> dict[
     )
     if result.get("base64"):
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(base64.b64decode(result["base64"]))
+        with target.open("xb") as output:
+            output.write(base64.b64decode(result["base64"]))
     return result
 
 
@@ -189,11 +194,13 @@ def _response_summary(result: dict[str, Any]) -> dict[str, Any]:
         "ok": bool(result.get("ok")),
         "httpStatus": result.get("status"),
         "contentType": _redact_text(result.get("contentType"), 120),
-        "filename": _redact_text(result.get("filename"), 200),
+        "filename": "<redacted>" if result.get("filename") else "",
     }
     if "json" in result:
         summary["responseType"] = "json"
-        summary["json"] = _summarize_response_value(result.get("json"))
+        body = result.get("json")
+        code = body.get("code") if isinstance(body, dict) else None
+        summary["json"] = {"code": code if isinstance(code, int) else None, "bodyType": type(body).__name__}
     elif result.get("base64"):
         summary["responseType"] = "binary"
         try:
@@ -484,7 +491,6 @@ class TestSalesOrderExportFieldValidation:
         manifest: list[dict[str, Any]] = []
         for index, template in enumerate(templates, start=1):
             file_path = REPORT_DIR / f"template_{index:03d}.xlsx"
-            file_path.unlink(missing_ok=True)
             payload = {
                 "checkColumns": template["columns"],
                 "orderNos": order_numbers,
@@ -513,7 +519,7 @@ class TestSalesOrderExportFieldValidation:
                 diagnostic["responseSummary"] = _response_summary(export_result)
             except Exception as exc:  # noqa: BLE001 - persist the per-template failure and continue
                 diagnostic["failureReason"] = f"export_request_exception:{type(exc).__name__}"
-                diagnostic["responseSummary"] = {"exception": _redact_text(exc)}
+                diagnostic["responseSummary"] = {"exception": type(exc).__name__}
                 blocking_failures.append(diagnostic)
                 manifest.append(diagnostic)
                 continue
@@ -528,18 +534,24 @@ class TestSalesOrderExportFieldValidation:
                 headers, rows = _read_workbook(file_path)
             except Exception as exc:  # noqa: BLE001 - preserve template-level diagnostics
                 diagnostic["failureReason"] = f"workbook_read_exception:{type(exc).__name__}"
-                diagnostic["responseSummary"]["workbookReadError"] = _redact_text(exc)
+                diagnostic["responseSummary"]["workbookReadError"] = type(exc).__name__
                 blocking_failures.append(diagnostic)
                 manifest.append(diagnostic)
                 continue
 
             validation = _validate_fields(template, rows, order_numbers, list_records, detail_data)
+            # Keep the original in-memory checks, and omit business values from the report.
+            safe_validation = {
+                **validation,
+                "missingOrders": ["<redacted>"] * len(validation["missingOrders"]),
+                "mismatches": [{"column": item["column"], "field": item["field"]} for item in validation["mismatches"]],
+            }
             diagnostic.update(
                 {
                     "status": "passed" if rows else "failed",
                     "columns": len(headers),
                     "rows": len(rows),
-                    **validation,
+                    **safe_validation,
                 }
             )
             if not rows:
@@ -548,7 +560,10 @@ class TestSalesOrderExportFieldValidation:
             manifest.append(diagnostic)
 
         (REPORT_DIR / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-        (REPORT_DIR / "orders.txt").write_text("\n".join(order_numbers), encoding="utf-8")
+        order_digest = hashlib.sha256("\n".join(order_numbers).encode("utf-8")).hexdigest()
+        (REPORT_DIR / "order-evidence.json").write_text(
+            json.dumps({"count": len(order_numbers), "sha256": order_digest}), encoding="utf-8"
+        )
 
         assert len(templates) == len(manifest), "Not every realtime template produced a workbook"
         assert not blocking_failures, (

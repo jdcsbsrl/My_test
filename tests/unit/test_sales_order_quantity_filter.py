@@ -1,8 +1,34 @@
 from modules.auto_test.core.sales_order_quantity_filter import (
     OrderProductMetrics,
+    QuantityFilter,
     metrics_by_order,
     order_product_metrics,
 )
+
+import pytest
+
+
+@pytest.mark.parametrize("threshold", [2, 3, 4, 5, 6])
+def test_multi_kind_exact_counts_distinct_children(threshold):
+    items = [
+        {"itemId": "A", "quantity": 3},
+        {
+            "groupSkuId": "G",
+            "detail": [{"itemId": str(i), "quantity": 1} for i in range(1, threshold)]
+            + [{"itemId": "A", "quantity": 2}],
+        },
+    ]
+    metrics = order_product_metrics(items, require_complete=True)
+    assert metrics.sku_types == threshold
+    assert QuantityFilter("35", threshold).matches(metrics)
+    assert not QuantityFilter("35", threshold).matches(OrderProductMetrics(threshold + 1, 100))
+    assert not QuantityFilter("35", threshold).matches(OrderProductMetrics(threshold - 1, 100))
+
+
+@pytest.mark.parametrize("value", [0, 1, 7, True, 2.0])
+def test_multi_kind_exact_rejects_unconfirmed_thresholds(value):
+    with pytest.raises(ValueError):
+        QuantityFilter("35", value)
 
 
 def test_order_product_metrics_counts_distinct_products_and_quantity() -> None:

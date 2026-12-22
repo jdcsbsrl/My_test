@@ -2,12 +2,18 @@
 
 import base64
 import json
+import re
 from calendar import monthrange
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import date, datetime, time, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
+
+from modules.auto_test.core.export_task_pagination import collect_export_task_pages, validated_export_task_id
+from modules.auto_test.core.pagination_contract import expected_rows_on_page
+
+_REPORT_DECIMAL_FORMAT = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 
 DIMENSIONS = {
     "sku": "queryOmsInventoryNew",
@@ -141,8 +147,107 @@ def group_sales_by_sku(
         sku = row.get(sku_key)
         if not sku:
             raise ValueError("Missing SKU in report detail")
-        totals[str(sku)] += Decimal(str(row.get(sales_key) or 0))
+        totals[str(sku)] += require_report_decimal(row.get(sales_key))
     return dict(totals)
+
+
+def _compact_quantity(value: Decimal) -> int | Decimal:
+    return int(value) if value == value.to_integral_value() else value
+
+
+def iter_sku_report_rows(
+    fetch_page: Callable[[int], Mapping[str, Any]], *, page_size: int = 500, max_pages: int = 200
+) -> Iterator[Mapping[str, Any]]:
+    """Validate SKU report pages without assuming which metrics the caller needs."""
+    if type(page_size) is not int or type(max_pages) is not int or min(page_size, max_pages) < 1:
+        raise ValueError("Invalid SKU report query budget")
+    seen = set()
+    first_total = None
+    for number in range(1, max_pages + 1):
+        body = fetch_page(number)
+        if not isinstance(body, Mapping) or body.get("code") != 200:
+            raise ValueError("SKU report unavailable")
+        total, rows = body.get("total"), body.get("rows")
+        if type(total) is not int or total < 0 or not isinstance(rows, list):
+            raise ValueError("Invalid SKU report page")
+        if first_total is None:
+            first_total = total
+        elif total != first_total:
+            raise ValueError("SKU report total changed")
+        expected = expected_rows_on_page(total, number, page_size)
+        if len(rows) != expected:
+            raise ValueError("Incomplete SKU report page")
+        for row in rows:
+            sku = row.get("itemId") if isinstance(row, Mapping) else None
+            if isinstance(sku, bool) or not isinstance(sku, (str, int)) or not str(sku).strip():
+                raise ValueError("Missing SKU report identity")
+            sku = str(sku)
+            if sku in seen:
+                raise ValueError("Duplicate SKU report identity")
+            seen.add(sku)
+            yield row
+        if len(seen) == total:
+            return
+    raise ValueError("SKU report page budget exhausted")
+
+
+def sku_report_metrics(
+    fetch_page: Callable[[int], Mapping[str, Any]], *, page_size: int = 500, max_pages: int = 200
+) -> dict[str, dict[str, Any]]:
+    """Read sales and distinct-order counts for a complete observed SKU listing."""
+    metrics = {}
+    for row in iter_sku_report_rows(fetch_page, page_size=page_size, max_pages=max_pages):
+        sales = require_report_decimal(row.get("salesNumber"))
+        orders = require_report_decimal(row.get("orderQuantity"))
+        if sales < 0 or orders < 0 or orders != orders.to_integral_value():
+            raise ValueError("Invalid SKU report metrics")
+        metrics[str(row["itemId"])] = {"sales": _compact_quantity(sales), "orders": int(orders)}
+    return metrics
+
+
+class OrderSourcePaginationError(ValueError):
+    """Order-source pages cannot establish a stable, complete scope."""
+
+
+def iter_order_source_pages(
+    fetch_page: Callable[[int], Mapping[str, Any]], *, max_pages: int
+) -> Iterator[tuple[int, list[Mapping[str, Any]], int]]:
+    """Validate order headers while allowing a caller to stop after finding a sample.
+
+    The total counts order headers. The caller owns fetching, time budgets and
+    any detail queries. Exhaustion establishes completeness only for this scan.
+    """
+    if type(max_pages) is not int or max_pages < 1:
+        raise ValueError("max_pages must be positive")
+    seen: set[str] = set()
+    first_total = None
+    for number in range(1, max_pages + 1):
+        body = fetch_page(number)
+        if not isinstance(body, Mapping):
+            raise OrderSourcePaginationError("invalid order page")
+        rows, total = body.get("rows"), body.get("total")
+        if not isinstance(rows, list) or type(total) is not int or total < 0:
+            raise OrderSourcePaginationError("invalid order page or total")
+        if first_total is None:
+            first_total = total
+        elif total != first_total:
+            raise OrderSourcePaginationError("order total changed during pagination")
+        if not rows and len(seen) < total:
+            raise OrderSourcePaginationError("empty page before reported total")
+        for row in rows:
+            identity = row.get("orderNo") if isinstance(row, Mapping) else None
+            if isinstance(identity, bool) or not isinstance(identity, (str, int)) or not str(identity).strip():
+                raise OrderSourcePaginationError("missing order number")
+            identity = str(identity)
+            if identity in seen:
+                raise OrderSourcePaginationError("duplicate order number across pages")
+            seen.add(identity)
+        if len(seen) > total:
+            raise OrderSourcePaginationError("order count exceeds reported total")
+        yield number, rows, total
+        if len(seen) == total:
+            return
+    raise OrderSourcePaginationError(f"order query exceeded {max_pages} pages ({len(seen)}/{first_total} orders)")
 
 
 def order_item_rows(groups: Iterable[Mapping[str, Any]]) -> Iterator[Mapping[str, Any]]:
@@ -185,30 +290,38 @@ def _is_removed_order_item(item: Mapping[str, Any]) -> bool:
 
 def aggregate_orders(
     orders: Iterable[Mapping[str, Any]], items_by_order: Mapping[str, list[Mapping[str, Any]]]
-) -> dict[str, dict[str, int]]:
+) -> dict[str, dict[str, Any]]:
     """Aggregate valid orders by SKU; an order is counted once per SKU."""
-    sales: defaultdict[str, int] = defaultdict(int)
+    sales: defaultdict[str, Decimal] = defaultdict(Decimal)
     order_numbers: defaultdict[str, set[str]] = defaultdict(set)
+    seen_orders = {}
     for order in orders:
-        order_no = str(order.get("orderNo") or "")
-        if not order_no:
+        raw_order_no = order.get("orderNo")
+        if isinstance(raw_order_no, bool) or not isinstance(raw_order_no, (str, int)) or not str(raw_order_no).strip():
             raise ValueError("Order number is required for distinct counting")
+        order_no = str(raw_order_no)
+        status = str(order.get("orderStatus"))
+        if order_no in seen_orders:
+            if seen_orders[order_no] != status:
+                raise ValueError("Conflicting order status")
+            continue
+        seen_orders[order_no] = status
         if str(order.get("orderStatus")) == "6":
             continue
         if order_no not in items_by_order:
             raise ValueError(f"Missing order details for {order_no}")
         for item in order_item_rows(items_by_order[order_no] or []):
             sku = item.get("itemId")
-            quantity = int(item.get("quantity") or 0)
+            quantity = require_report_decimal(item.get("quantity")) if sku else Decimal(0)
             if sku and quantity > 0:
                 sales[str(sku)] += quantity
                 order_numbers[str(sku)].add(order_no)
-    return {sku: {"sales": total, "orders": len(order_numbers[sku])} for sku, total in sales.items()}
+    return {sku: {"sales": _compact_quantity(total), "orders": len(order_numbers[sku])} for sku, total in sales.items()}
 
 
 def find_underreported_sku_metrics(
     report_metrics: Mapping[str, Mapping[str, Any]], source_metrics: Mapping[str, Mapping[str, Any]]
-) -> dict[str, dict[str, dict[str, int]]]:
+) -> dict[str, dict[str, dict[str, Any]]]:
     """Find report metrics below a known order sample's contribution.
 
     Order-list results can omit orders whose stores have no assigned manager, so
@@ -218,8 +331,10 @@ def find_underreported_sku_metrics(
     underreported = {}
     for sku, source in source_metrics.items():
         report = report_metrics.get(sku, {})
-        expected = {key: int(source.get(key) or 0) for key in ("sales", "orders")}
-        actual = {key: int(report.get(key) or 0) for key in ("sales", "orders")}
+        expected = {key: require_report_decimal(source.get(key, 0)) for key in ("sales", "orders")}
+        actual = {key: require_report_decimal(report.get(key, 0)) for key in ("sales", "orders")}
+        expected = {key: _compact_quantity(value) for key, value in expected.items()}
+        actual = {key: _compact_quantity(value) for key, value in actual.items()}
         if any(actual[key] < expected[key] for key in expected):
             underreported[str(sku)] = {"report": actual, "orderSourceSample": expected}
     return underreported
@@ -246,7 +361,7 @@ def order_source_breakdown(
                 if _is_removed_order_item(item):
                     continue
                 item_id = str(item.get("itemId") or "")
-                quantity = int(item.get("quantity") or 0)
+                quantity = _compact_quantity(require_report_decimal(item.get("quantity"))) if item.get("itemId") else 0
                 if item_id not in targets or quantity <= 0:
                     continue
                 line: dict[str, Any] = {
@@ -284,7 +399,7 @@ def category_order_counts(
             raise ValueError(f"Missing order details for {order_no}")
         for item in order_item_rows(items_by_order[order_no] or []):
             sku = str(item.get("itemId") or "")
-            if sku and int(item.get("quantity") or 0) > 0:
+            if sku and require_report_decimal(item.get("quantity")) > 0:
                 if sku not in sku_categories:
                     raise ValueError(f"Missing category for SKU {sku}")
                 grouped[sku_categories[sku]].add(order_no)
@@ -296,32 +411,32 @@ def list_export_tasks(
     page_size: int = 100,
     max_pages: int = 200,
 ) -> list[Mapping[str, Any]]:
-    """Read every reported export-task page; incomplete pagination is an error."""
-    tasks = []
-    for page in range(1, max_pages + 1):
-        body = fetch_page(page, page_size)
-        if body.get("code") != 200 or not isinstance(body.get("total"), int):
-            raise ValueError("Task list returned an invalid response")
-        rows = body.get("rows") or []
-        if not isinstance(rows, list):
-            raise ValueError("Task list rows must be a list")
-        tasks.extend(rows)
-        if page * page_size >= body["total"]:
-            if len(tasks) < body["total"]:
-                raise ValueError("Task pagination ended before the reported total")
-            return tasks
-        if not rows:
-            raise ValueError("Task pagination ended before the reported total")
-    raise ValueError("Task pagination exceeded its safety limit")
+    """Compatibility entry point for shared export-task pagination."""
+    return collect_export_task_pages(fetch_page, page_size=page_size, max_pages=max_pages)
 
 
 def export_task_id(task: Mapping[str, Any]) -> str:
     """Return an export task's stable identifier from supported API field names."""
-    for key in ("id", "taskId", "exportTaskId"):
-        value = task.get(key)
-        if value not in (None, ""):
-            return str(value)
-    raise ValueError("Export task row is missing its task ID")
+    identity = validated_export_task_id(task)
+    if identity is None:
+        raise ValueError("Export task row is missing its task ID")
+    return identity
+
+
+def require_report_decimal(value: Any) -> Decimal:
+    """Require an explicit finite number in decimal or scientific notation."""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float, Decimal)) or not str(value).strip():
+        raise ValueError("Missing or invalid report quantity")
+    text = str(value).strip()
+    if not _REPORT_DECIMAL_FORMAT.fullmatch(text):
+        raise ValueError("Invalid report quantity format")
+    try:
+        number = Decimal(text)
+    except InvalidOperation:
+        raise ValueError("Invalid report quantity") from None
+    if not number.is_finite():
+        raise ValueError("Non-finite report quantity")
+    return number
 
 
 def token_user_id(token: str) -> str | None:

@@ -23,6 +23,29 @@ EXPORT_TEMPLATE_ALIASES = (
 
 
 class SalesOrderExportPage(BasePage):
+    def _checked_export_file(self, path, filename, url):
+        from modules.auto_test.core.sales_order_export_lifecycle import ExportEvidenceError, verify_sales_export_file
+
+        try:
+            digest = verify_sales_export_file(path)
+        except (OSError, ExportEvidenceError):
+            return {
+                "success": False,
+                "error": "invalid_export_workbook",
+                "filename": None,
+                "file_path": None,
+                "file_size": 0,
+                "url": self._redact_url(url),
+            }
+        return {
+            "success": True,
+            "filename": filename,
+            "file_path": str(path),
+            "file_size": path.stat().st_size,
+            "sha256": digest,
+            "url": self._redact_url(url),
+        }
+
     EXPORT_READY_SELECTORS = (
         'input[placeholder*="选择导出模板"]:visible',
         'input[placeholder*="请选择导出模板"]:visible',
@@ -755,13 +778,17 @@ class SalesOrderExportPage(BasePage):
             headers = response.headers
             content_type = headers.get("content-type", "").lower()
             disposition = headers.get("content-disposition", "").lower()
-            if "attachment" in disposition or any(
-                marker in content_type for marker in ("spreadsheet", "excel", "octet-stream")
+            is_order_export = "/sales/order/batch/orderexport" in response.url.lower()
+            if is_order_export and (
+                "attachment" in disposition
+                or any(marker in content_type for marker in ("spreadsheet", "excel", "octet-stream"))
             ):
                 file_responses.append(response)
-            if "export" in response.url.lower():
+            if is_order_export:
                 export_response_objects.append(response)
-                export_responses.append({"url": response.url, "status": response.status, "content_type": content_type})
+                export_responses.append(
+                    {"url": self._redact_url(response.url), "status": response.status, "content_type": content_type}
+                )
 
         self.page.on("response", capture_file_response)
         try:
@@ -780,14 +807,9 @@ class SalesOrderExportPage(BasePage):
             if file_size <= 0:
                 raise ValueError("下载文件为空")
 
-            result = {
-                "success": True,
-                "filename": filename,
-                "file_path": str(file_path),
-                "file_size": file_size,
-                "url": self._redact_url(download.url),
-            }
-            logger.info("导出下载成功（浏览器事件）: {}, 大小: {}字节", filename, file_size)
+            result = self._checked_export_file(file_path, filename, download.url)
+            if result["success"]:
+                logger.info("导出下载成功（浏览器事件）: {}, 大小: {}字节", filename, file_size)
             return result
         except Exception as e:
             if file_responses:
@@ -800,17 +822,11 @@ class SalesOrderExportPage(BasePage):
                 )
                 file_path = self._runtime_artifact_path("downloads", f"{uuid.uuid4().hex[:10]}_{filename}")
                 file_path.parent.mkdir(parents=True, exist_ok=True)
-                with file_path.open("wb") as export_file:
+                with file_path.open("xb") as export_file:
                     export_file.write(response.body())
                 file_size = file_path.stat().st_size
                 logger.info("从实时导出响应保存文件: {}, 大小: {}字节", filename, file_size)
-                return {
-                    "success": file_size > 0,
-                    "filename": filename,
-                    "file_path": str(file_path),
-                    "file_size": file_size,
-                    "url": self._redact_url(response.url),
-                }
+                return self._checked_export_file(file_path, filename, response.url)
             if export_response_objects:
                 response = export_response_objects[-1]
                 try:
@@ -819,9 +835,8 @@ class SalesOrderExportPage(BasePage):
                     payload = None
                 if isinstance(payload, dict):
                     logger.info(
-                        "实时导出接口结果: code={}, message={}, data_type={}",
+                        "实时导出接口结果: code={}, data_type={}",
                         payload.get("code"),
-                        payload.get("message") or payload.get("msg"),
                         type(payload.get("data")).__name__,
                     )
                     business_error = self._business_error_from_export_payload(payload, response.status)
@@ -876,16 +891,9 @@ class SalesOrderExportPage(BasePage):
                             )
                             file_path = self._runtime_artifact_path("downloads", f"{uuid.uuid4().hex[:10]}_{filename}")
                             file_path.parent.mkdir(parents=True, exist_ok=True)
-                            with file_path.open("wb") as export_file:
+                            with file_path.open("xb") as export_file:
                                 export_file.write(api_response.body())
-                            file_size = file_path.stat().st_size
-                            return {
-                                "success": file_size > 0,
-                                "filename": filename,
-                                "file_path": str(file_path),
-                                "file_size": file_size,
-                                "url": self._redact_url(absolute_url),
-                            }
+                            return self._checked_export_file(file_path, filename, absolute_url)
             messages = self.page.locator(
                 ".el-message:visible, .el-notification:visible, [role='alert']:visible"
             ).all_text_contents()
@@ -896,7 +904,7 @@ class SalesOrderExportPage(BasePage):
             )
             return {
                 "success": False,
-                "error": self._redact_text(e),
+                "error": type(e).__name__,
                 "filename": None,
                 "file_path": None,
                 "file_size": 0,
@@ -908,11 +916,13 @@ class SalesOrderExportPage(BasePage):
     @allure.step("下载到指定路径")
     def download_to(self, save_path: str, timeout: int = 120000) -> dict:
         target_path = self._resolve_download_path(save_path)
+        if target_path.exists():
+            raise FileExistsError("下载目标已存在，请使用本次运行的唯一文件名")
         target_path.parent.mkdir(parents=True, exist_ok=True)
         export_responses = []
 
         def capture_export_response(response) -> None:
-            if "export" in response.url.lower():
+            if "/sales/order/batch/orderexport" in response.url.lower():
                 export_responses.append(response)
 
         self.page.on("response", capture_export_response)
@@ -930,24 +940,27 @@ class SalesOrderExportPage(BasePage):
                 if file_size <= 0:
                     raise ValueError("下载文件为空")
 
-                return {
-                    "success": True,
-                    "filename": filename,
-                    "file_path": str(target_path),
-                    "file_size": file_size,
-                    "url": self._redact_url(download.url),
-                }
+                return self._checked_export_file(target_path, filename, download.url)
             except Exception as e:
                 business_error = None
                 response_url = None
-                if export_responses:
-                    response = export_responses[-1]
+                if len(export_responses) == 1:
+                    response = export_responses[0]
                     response_url = response.url
                     try:
                         payload = response.json()
                     except Exception:
                         payload = None
                     business_error = self._business_error_from_export_payload(payload, response.status)
+                    content_type = response.headers.get("content-type", "").lower()
+                    if (
+                        not business_error
+                        and 200 <= response.status < 300
+                        and any(kind in content_type for kind in ("spreadsheet", "excel", "octet-stream"))
+                    ):
+                        with target_path.open("xb") as output:
+                            output.write(response.body())
+                        return self._checked_export_file(target_path, target_path.name, response.url)
                 if business_error:
                     if business_error.get("trace_id"):
                         logger.error("下载导出业务失败 trace_id={}", business_error["trace_id"])
@@ -961,39 +974,11 @@ class SalesOrderExportPage(BasePage):
                         "url": self._redact_url(response_url),
                     }
 
-                logger.warning(f"下载失败: {e}")
-
-                try:
-                    import glob
-
-                    download_dir = target_path.parent
-                    base_name = target_path.stem
-
-                    max_wait = 60
-                    start_time = time.time()
-                    while time.time() - start_time < max_wait:
-                        files = glob.glob(os.path.join(str(download_dir), f"*{base_name}*.xlsx"))
-                        if files:
-                            os.replace(files[0], target_path)
-                            file_size = target_path.stat().st_size
-                            if file_size <= 0:
-                                raise ValueError("轮询到的下载文件为空")
-                            return {
-                                "success": True,
-                                "filename": target_path.name,
-                                "file_path": str(target_path),
-                                "file_size": file_size,
-                                "url": None,
-                            }
-                        self.wait_for_poll_interval(2000)
-
-                    logger.warning("轮询检测下载文件超时")
-                except Exception as poll_e:
-                    logger.warning(f"轮询检测下载文件失败: {poll_e}")
+                logger.warning("下载失败: {}", type(e).__name__)
 
                 return {
                     "success": False,
-                    "error": self._redact_text(e),
+                    "error": type(e).__name__,
                     "filename": None,
                     "file_path": None,
                     "file_size": 0,

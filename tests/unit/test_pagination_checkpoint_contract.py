@@ -1,0 +1,94 @@
+"""Offline checks for the 1004106 pagination identity evidence adapter."""
+
+from __future__ import annotations
+
+import hashlib
+from types import SimpleNamespace
+
+from modules.auto_test.tests.test_pagination_requirement_1004106 import (
+    _full_page_2000_checkpoint_result,
+    _row_count_checkpoint_result,
+    _response_summary,
+    _verify_page_identity,
+)
+
+
+def _response(rows, total):
+    request = SimpleNamespace(post_data_json={"pageSize": 2, "pageNum": 1}, url="https://local.test/list")
+    return SimpleNamespace(
+        request=request,
+        url="https://local.test/list",
+        status=200,
+        headers={"content-type": "application/json"},
+        json=lambda: {"code": 0, "total": total, "rows": rows},
+    )
+
+
+def _identity(value):
+    return hashlib.sha256(str(value).encode("utf-8")).hexdigest()
+
+
+def test_pagination_identity_requires_a_business_key_for_cross_page_proof():
+    first = _response_summary(_response([{"record_id": 1}, {"record_id": 2}], 3))
+    second = _response_summary(_response([{"record_id": 3}], 3))
+
+    status, reason = _verify_page_identity(first, second, total=3, size=2, field=None)
+
+    assert status == "PARTIAL"
+    assert "unique-key" in reason
+
+
+def test_pagination_identity_detects_overlap_and_missing_rows():
+    first = _response_summary(_response([{"record_id": 1}, {"record_id": 2}], 3), "record_id")
+    overlap = _response_summary(_response([{"record_id": 2}], 3), "record_id")
+    missing = _response_summary(_response([{"record_id": 3}], 4), "record_id")
+
+    overlap_status, overlap_reason = _verify_page_identity(first, overlap, total=3, size=2, field="record_id")
+    missing_status, missing_reason = _verify_page_identity(first, missing, total=4, size=2, field="record_id")
+
+    assert overlap_status == "FAIL" and "overlap" in overlap_reason
+    assert missing_status == "FAIL" and "every unique record" in missing_reason
+
+
+def test_pagination_identity_limits_coverage_to_observed_pages():
+    first = _response_summary(_response([{"record_id": 1}, {"record_id": 2}], 5), "record_id")
+    second = _response_summary(_response([{"record_id": 3}, {"record_id": 4}], 5), "record_id")
+
+    status, reason = _verify_page_identity(first, second, total=5, size=2, field="record_id")
+
+    assert status == "PARTIAL"
+    assert "first two pages" in reason
+
+
+def test_pagination_identity_marks_single_page_as_not_applicable():
+    status, reason = _verify_page_identity(None, None, total=20, size=20, field="record_id")
+
+    assert status == "NOT_APPLICABLE"
+    assert "no second page" in reason
+
+
+def test_response_summary_hashes_business_keys_instead_of_persisting_them():
+    summary = _response_summary(_response([{"record_id": "ORDER-PRIVATE-1"}], 1), "record_id")
+
+    assert summary["identity_fingerprints"] == [_identity("ORDER-PRIVATE-1")]
+    assert "ORDER-PRIVATE-1" not in str(summary)
+
+
+def test_row_count_failure_is_not_hidden_by_other_unparsed_sizes():
+    status, reason = _row_count_checkpoint_result(["page size 20 returned 19 rows"], [2000, 1000])
+
+    assert status == "FAIL"
+    assert "19 rows" in reason
+    assert "1000, 2000" in reason
+
+
+def test_full_2000_page_separates_missing_count_from_wrong_count():
+    parse_status, parse_reason = _full_page_2000_checkpoint_result(
+        2000, {"rows": None, "response_parse_error": "JSONDecodeError"}
+    )
+    short_status, short_reason = _full_page_2000_checkpoint_result(2000, {"rows": 1999})
+    shortage_status, shortage_reason = _full_page_2000_checkpoint_result(1999, {"rows": 1999})
+
+    assert parse_status == "PARTIAL" and "JSONDecodeError" in parse_reason
+    assert short_status == "FAIL" and "1999" in short_reason
+    assert shortage_status == "DATA_NOT_READY" and "1999" in shortage_reason

@@ -28,6 +28,7 @@ def test_async_export_accepts_a_stable_matching_query_snapshot():
         task_name="sales-volume-sku",
         filters={},
         task_conditions={},
+        row_counts=(1, 1, 1),
     )
 
     assert result == {"status": "stable_snapshot_match", "matchedSnapshots": ["before", "after"]}
@@ -49,6 +50,7 @@ def test_async_export_accepts_a_matching_snapshot_when_live_data_changes(matched
         task_name="sales-volume-sku",
         filters={},
         task_conditions={},
+        row_counts=(1, 1, 1),
     )
 
     assert result["status"] == "source_changed_export_matches_observed_snapshot"
@@ -68,6 +70,7 @@ def test_async_export_marks_unmatched_snapshot_drift_incomplete():
             task_name="sales-volume-sku",
             filters={},
             task_conditions={},
+            row_counts=(1, 1, 1),
         )
 
 
@@ -83,6 +86,7 @@ def test_async_export_keeps_a_stable_export_mismatch_as_a_failure():
             task_name="sales-volume-sku",
             filters={},
             task_conditions={},
+            row_counts=(1, 1, 1),
         )
 
 
@@ -402,7 +406,7 @@ def test_procurement_source_reconciliation_calls_shared_assertions(monkeypatch):
     monkeypatch.setattr(
         report_tests,
         "_assert_sku_sales_match_order_source",
-        lambda *args: calls.setdefault("sales", args),
+        lambda *args, **kwargs: (calls.setdefault("sales_options", kwargs), calls.setdefault("sales", args)),
     )
     monkeypatch.setattr(
         report_tests,
@@ -427,6 +431,8 @@ def test_procurement_source_reconciliation_calls_shared_assertions(monkeypatch):
         administrator_client,
         "https://test.invalid",
     )
+    assert calls["sales_options"]["source_scope_verified"] is False
+    assert callable(calls["sales_options"]["reference_report_query"])
     assert calls["inventory"] == (
         administrator_client,
         "https://test.invalid",

@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 from urllib.parse import quote
 
+from requests.exceptions import Timeout
+
 from modules.auto_test.core.regression_session import regression_session
 from modules.trae_test.utils.runtime_paths import runtime_dir
 
@@ -94,6 +96,31 @@ def build_payload(flag: str, page_num: int, page_size: int) -> dict[str, Any]:
     return payload
 
 
+def _parse_total(value: Any) -> int | None:
+    """Accept nonnegative integers and decimal integer strings, including signed strings."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ResponseShapeError("response total is not an integer")
+    if isinstance(value, int):
+        total = value
+    elif isinstance(value, str):
+        text = value.strip()
+        digits = text[1:] if text[:1] in ("+", "-") else text
+        if not digits or not digits.isascii() or not digits.isdecimal():
+            raise ResponseShapeError("response total is not an integer")
+        try:
+            total = int(text)
+        except ValueError as exc:
+            raise ResponseShapeError("response total is not an integer") from exc
+    else:
+        # Reject floats, including integral floats, NaN and infinity.
+        raise ResponseShapeError("response total is not an integer")
+    if total < 0:
+        raise ResponseShapeError("response total is negative")
+    return total
+
+
 def extract_page(body: Mapping[str, Any]) -> tuple[list[dict[str, Any]], int | None]:
     data = body.get("data")
     if not isinstance(data, dict):
@@ -105,19 +132,11 @@ def extract_page(body: Mapping[str, Any]) -> tuple[list[dict[str, Any]], int | N
             if key not in container:
                 continue
             rows = container[key]
-            total_raw = container.get("total", data.get("total"))
-            if rows is None and str(total_raw) == "0":
+            total = _parse_total(container.get("total", data.get("total")))
+            if rows is None and total == 0:
                 rows = []
             if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
                 raise ResponseShapeError(f"response {key} is not an order array")
-            if total_raw is None:
-                return rows, None
-            try:
-                total = int(total_raw)
-            except (TypeError, ValueError) as exc:
-                raise ResponseShapeError("response total is not an integer") from exc
-            if total < 0:
-                raise ResponseShapeError("response total is negative")
             return rows, total
     raise ResponseShapeError("response has no recognized order array")
 
@@ -167,6 +186,12 @@ def query_status(client: Any, label: str, flag: str, page_size: int, max_pages: 
     observed: Counter[str] = Counter()
     page_count = 0
     total: int | None = None
+    first_total: int | None = None
+    total_observations: list[dict[str, int | None]] = []
+    saw_missing_total = False
+    total_changed = False
+    integrity_reasons: list[str] = []
+    stop_reason = "MAX_PAGES"
     complete = False
     error: Exception | None = None
     seen_order_numbers: set[str] = set()
@@ -189,9 +214,18 @@ def query_status(client: Any, label: str, flag: str, page_size: int, max_pages: 
             rows, page_total = extract_page(body)
         except Exception as exc:
             error = exc
+            stop_reason = "QUERY_TIMEOUT" if isinstance(exc, (TimeoutError, Timeout)) else "QUERY_ERROR"
+            integrity_reasons.append(stop_reason)
             break
         page_count += 1
+        total_observations.append({"page": page_num, "total": page_total})
+        if page_total is None:
+            saw_missing_total = True
+        if first_total is None and page_total is not None:
+            first_total = page_total
         if page_total is not None:
+            if total is not None and page_total != total:
+                total_changed = True
             total = page_total
         inspected = inspect_rows(rows, flag)
         count += inspected["row_count"]
@@ -206,18 +240,43 @@ def query_status(client: Any, label: str, flag: str, page_size: int, max_pages: 
                 duplicate_order_count += 1
             else:
                 seen_order_numbers.add(order_no)
-        if total is not None:
-            if count >= total:
+        if total_changed:
+            integrity_reasons.append("TOTAL_CHANGED")
+        if saw_missing_total and first_total is not None:
+            integrity_reasons.append("TOTAL_AVAILABILITY_CHANGED")
+        if len(rows) > page_size:
+            integrity_reasons.append("PAGE_SIZE_EXCEEDED")
+        if first_total is not None and count > first_total:
+            integrity_reasons.append("ROWS_EXCEED_TOTAL")
+        if integrity_reasons:
+            stop_reason = "INCONSISTENT_PAGINATION"
+            break
+        if first_total is not None:
+            if count == first_total:
                 complete = True
+                stop_reason = "TOTAL_REACHED"
                 break
             if not rows:
+                integrity_reasons.append("EMPTY_PAGE_BEFORE_TOTAL")
+                stop_reason = "EARLY_EMPTY_PAGE"
                 break
-        elif not rows or len(rows) < page_size:
+            if len(rows) < page_size:
+                integrity_reasons.append("SHORT_PAGE_BEFORE_TOTAL")
+                stop_reason = "EARLY_SHORT_PAGE"
+                break
+        elif len(rows) < page_size:
             complete = True
+            stop_reason = "SHORT_PAGE_WITHOUT_TOTAL"
             break
 
-    # Counting the same order twice cannot establish that every result was checked.
-    if duplicate_order_count or (page_count > 1 and missing_order_no_count):
+    if duplicate_order_count:
+        integrity_reasons.append("DUPLICATE_ORDER_NO")
+    if missing_order_no_count:
+        integrity_reasons.append("MISSING_ORDER_NO")
+    if stop_reason == "MAX_PAGES":
+        integrity_reasons.append("MAX_PAGES")
+    # A row count alone cannot establish complete, stable identity coverage.
+    if integrity_reasons:
         complete = False
     if mismatch:
         status = "FAIL"
@@ -246,6 +305,13 @@ def query_status(client: Any, label: str, flag: str, page_size: int, max_pages: 
         "pages_checked": page_count,
         "rows_checked": count,
         "reported_total": total,
+        "first_total": first_total,
+        "last_total": total_observations[-1]["total"] if total_observations else None,
+        "total_observations": total_observations,
+        "total_changed": total_changed,
+        "unique_order_count": len(seen_order_numbers),
+        "stop_reason": stop_reason,
+        "integrity_reasons": integrity_reasons,
         "complete": complete,
         "missing_status_count": missing,
         "mismatch_count": mismatch,

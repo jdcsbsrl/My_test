@@ -1,11 +1,13 @@
 """Export task list interactions for manual TEST/UAT slow regressions."""
 
+import base64
+import json
 import os
 import time
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
-from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import Error as PlaywrightError, Page, TimeoutError as PlaywrightTimeoutError
 
 
 class ExportTaskPage:
@@ -14,6 +16,91 @@ class ExportTaskPage:
 
     def row(self, task_name: str):
         return self.page.locator("tr").filter(has_text=task_name).first
+
+    def current_creator_id(self) -> str | None:
+        """Read only the authenticated identity claim used by the task-list contract."""
+        from modules.auto_test.core.sales_volume_contract import token_user_id
+
+        token = self.page.evaluate("""() => {
+            for (const key of ['Admin-Token', 'access_token', 'accessToken', 'token', 'Authorization']) {
+                const value = localStorage.getItem(key) || sessionStorage.getItem(key);
+                if (value) return value.replace(/^Bearer\\s+/i, '');
+            }
+            return '';
+        }""")
+        return token_user_id(token)
+
+    def _read_task_resource(self, url: str, *, binary: bool = False) -> dict:
+        """Read a same-origin resource in the current authenticated browser session."""
+        resolved = urljoin(self.page.url, url)
+        target, origin = urlsplit(resolved), urlsplit(self.page.url)
+        if (
+            target.scheme not in {"http", "https"}
+            or target.username
+            or target.password
+            or target.fragment
+            or ".." in target.path.split("/")
+            or "\\" in target.path
+            or (target.scheme, target.netloc) != (origin.scheme, origin.netloc)
+        ):
+            raise PermissionError("Export resource must be same-origin")
+        try:
+            response = self.page.evaluate(
+                """async ({url, binary}) => {
+                const read = key => localStorage.getItem(key) || sessionStorage.getItem(key) || '';
+                let token = '';
+                for (const key of ['Admin-Token', 'access_token', 'accessToken', 'token', 'Authorization']) {
+                    token = read(key);
+                    if (token) break;
+                }
+                const headers = {};
+                if (token) {
+                    headers.Authorization = token.startsWith('Bearer ') ? token : `Bearer ${token}`;
+                    headers['Admin-Token'] = token.replace(/^Bearer\\s+/i, '');
+                }
+                const client = read('clientid') || read('client_id') || read('Clientid') || read('CLIENT_ID');
+                if (client) headers.clientid = client;
+                const response = await fetch(url, {headers, credentials: 'include', redirect: 'error',
+                                                    signal: AbortSignal.timeout(60000)});
+                if (!response.ok) return {status: response.status};
+                const contentType = response.headers.get('content-type') || '';
+                if (!binary) return {status: response.status, text: await response.text()};
+                const bytes = new Uint8Array(await response.arrayBuffer());
+                let data = '';
+                for (let i = 0; i < bytes.length; i += 8192)
+                    data += String.fromCharCode(...bytes.subarray(i, i + 8192));
+                return {status: response.status, contentType, base64: btoa(data)};
+            }""",
+                {"url": resolved, "binary": binary},
+            )
+        except PlaywrightError:
+            raise OSError("Export resource unavailable") from None
+        if response["status"] in {401, 403}:
+            raise PermissionError("Export resource denied")
+        if not 200 <= response["status"] < 300:
+            raise OSError("Export resource unavailable")
+        return response
+
+    def fetch_sales_task_page(self, api_root: str, task_name: str, number: int, size: int) -> dict:
+        url = (
+            api_root.rstrip("/")
+            + "/oms-admin/base/exportTask/list?"
+            + urlencode({"taskName": task_name, "pageNum": number, "pageSize": size})
+        )
+        try:
+            body = json.loads(self._read_task_resource(url)["text"])
+        except (ValueError, KeyError):
+            raise OSError("Export task list is not JSON") from None
+        return body
+
+    def download_sales_task(self, task):
+        from modules.auto_test.core.sales_order_export_lifecycle import DownloadedExport
+        from modules.auto_test.core.sales_volume_contract import export_task_id
+
+        response = self._read_task_resource(str(task["fileUrl"]), binary=True)
+        return DownloadedExport(
+            export_task_id(task), base64.b64decode(response.get("base64", "")), response.get("contentType", "")
+        )
 
     def wait_for_success(self, task_name: str, timeout_ms: int | None = None) -> str:
         if timeout_ms is None:

@@ -242,7 +242,7 @@ class FakeOrderListClient:
         return FakeResponse(
             {
                 "code": 200,
-                "data": {"rows": [{"createTime": value} for value in timestamps]},
+                "data": {"rows": [{"orderNo": str(i), "createTime": value} for i, value in enumerate(timestamps)]},
             }
         )
 
@@ -454,16 +454,16 @@ class FakeTextNullOrderClient:
         return FakeResponse({"code": 200, "data": {"rows": [{"trackingNumber": None}, {"trackingNumber": "A1"}]}})
 
 
-def test_text_nulls_not_last_remains_a_confirmed_failure_without_collation_oracle():
+def test_text_nulls_not_last_requires_confirmed_null_ordering():
     from modules.auto_test.core.sales_order_sort_audit import SalesOrderSortAuditor
 
     report = SalesOrderSortAuditor(FakeTextNullOrderClient(), "test", page_size=10, max_pages=1).run(
         [field("物流单号")], directions=("asc",)
     )
     result = report["results"][0]
-    assert report["overall"] == "failed"
-    assert result["status"] == "fail_null_not_last"
-    assert result["severity"] == "failure"
+    assert report["overall"] == "warning"
+    assert result["status"] == "inconclusive_null_ordering"
+    assert result["severity"] == "warning"
 
 
 class FakeSkuClient:
@@ -509,7 +509,10 @@ class FakePagedOrderClient:
         if json["isAsc"] == "desc":
             values.reverse()
         start = (json["pageNum"] - 1) * json["pageSize"]
-        rows = [{"createTime": f"2026-09-{value:02d}T10:00:00Z"} for value in values[start : start + json["pageSize"]]]
+        rows = [
+            {"orderNo": str(value), "createTime": f"2026-09-{value:02d}T10:00:00Z"}
+            for value in values[start : start + json["pageSize"]]
+        ]
         return FakeResponse(
             {
                 "code": 200,

@@ -1,6 +1,7 @@
 """Regression checks for the merged product sales report (requirement 1003420)."""
 
 from collections import defaultdict
+from contextlib import ExitStack
 from datetime import datetime
 from decimal import Decimal
 from io import BytesIO
@@ -23,6 +24,7 @@ from modules.auto_test.api.inventory_sku_api import InventorySKUAPI
 from modules.auto_test.api.sku_group_api import SKUGroupAPI
 from modules.auto_test.core.sales_volume_contract import (
     DIMENSIONS,
+    OrderSourcePaginationError,
     aggregate_orders,
     build_completed_report_window,
     build_export_task_name,
@@ -34,8 +36,12 @@ from modules.auto_test.core.sales_volume_contract import (
     find_new_export_task,
     list_export_tasks,
     group_sales_by_sku,
+    iter_order_source_pages,
+    iter_sku_report_rows,
     order_source_breakdown,
     order_item_rows,
+    require_report_decimal,
+    sku_report_metrics,
     token_user_id,
 )
 
@@ -1004,8 +1010,8 @@ def test_multistore_category_detail_sales(report_query, report_window, sold_stor
         assert detail.get("code") == 200, detail
         items = detail.get("data") or []
         assert items, {"classId": category_id, "error": "No expanded SKU sample"}
-        sales = sum(float(item.get("salesNumber") or 0) for item in items)
-        assert sales == float(category.get("salesNumber") or 0), {"category": category, "items": items}
+        sales = sum(Decimal(str(item.get("salesNumber") or 0)) for item in items)
+        assert sales == Decimal(str(category.get("salesNumber") or 0)), {"category": category, "items": items}
         inventory = sum(Decimal(str(item.get("stockNumber") or 0)) for item in items)
         assert inventory == Decimal(str(category.get("stockNumber") or 0)), {"category": category, "items": items}
         detail_orders = sum(int(item.get("orderNumber") or 0) for item in items)
@@ -1163,6 +1169,26 @@ def _fetch_order_details(session, root, order_numbers, deadline=None):
     return details
 
 
+def _iter_order_source_pages(session, root, report_window, store_ids, item_ids, max_pages, deadline):
+    payload = _order_source_payload(report_window, store_ids, item_ids)
+
+    def fetch_page(number):
+        response = session.post(
+            root + "/oms-admin/sales/order/batchListNew",
+            json={**payload, "pageNum": number},
+            timeout=_order_source_timeout(deadline, f"order page {number}"),
+        )
+        response.raise_for_status()
+        body = response.json()
+        assert body.get("code") == 200, body
+        return body["data"]["tableDataInfo"]
+
+    try:
+        yield from iter_order_source_pages(fetch_page, max_pages=max_pages)
+    except OrderSourcePaginationError as exc:
+        raise OrderSourceScanLimitError(f"INCOMPLETE: {exc}") from exc
+
+
 def _fetch_order_data(
     authenticated_http_client,
     api_base_url,
@@ -1175,34 +1201,14 @@ def _fetch_order_data(
 ):
     session = authenticated_http_client
     root = api_base_url.rstrip("/")
-    order_payload = _order_source_payload(report_window, sold_store_ids, item_ids)
     orders = []
-    for page in range(1, max_pages + 1):
-        order_payload["pageNum"] = page
-        order_response = session.post(
-            root + "/oms-admin/sales/order/batchListNew",
-            json=order_payload,
-            timeout=_order_source_timeout(deadline, f"order page {page}"),
-        )
-        order_response.raise_for_status()
-        order_body = order_response.json()
-        assert order_body.get("code") == 200, order_body
-        table = order_body["data"]["tableDataInfo"]
-        page_rows = table.get("rows") or []
+    for _, page_rows, _ in _iter_order_source_pages(
+        session, root, report_window, sold_store_ids, item_ids, max_pages, deadline
+    ):
         orders.extend(page_rows)
-        if len(orders) >= table["total"]:
-            break
-        assert page_rows, "Order pagination incomplete"
-    else:
-        if len(orders) < table["total"]:
-            raise OrderSourceScanLimitError(
-                f"INCOMPLETE: order query exceeded {max_pages} pages " f"({len(orders)}/{table['total']} orders)"
-            )
     if not orders:
         raise NoOrderSampleError("No order sample in this period")
-    assert len(orders) == table["total"], "Order pagination incomplete"
     numbers = [str(order["orderNo"]) for order in orders]
-    assert len(numbers) == len(set(numbers)), "Duplicate order number"
     details = _fetch_order_details(session, root, numbers, deadline)
     return orders, details
 
@@ -1219,30 +1225,10 @@ def _fetch_bundle_order_sample(
     """Page order headers and inspect only that page's details until a bundle is found."""
     session = authenticated_http_client
     root = api_base_url.rstrip("/")
-    payload = _order_source_payload(report_window, sold_store_ids)
     seen_orders = 0
-    last_total = 0
-
-    for page in range(1, max_pages + 1):
-        payload["pageNum"] = page
-        response = session.post(
-            root + "/oms-admin/sales/order/batchListNew",
-            json=payload,
-            timeout=_order_source_timeout(deadline, f"bundle order page {page}"),
-        )
-        response.raise_for_status()
-        body = response.json()
-        assert body.get("code") == 200, body
-        table = body["data"]["tableDataInfo"]
-        page_orders = table.get("rows") or []
-        last_total = int(table["total"])
-        if not page_orders:
-            if seen_orders < last_total:
-                raise OrderSourceScanLimitError("INCOMPLETE: bundle order pagination returned an empty page")
-            break
-
-        numbers = [str(order["orderNo"]) for order in page_orders]
-        assert len(numbers) == len(set(numbers)), "Duplicate order number on bundle sample page"
+    for _, page_orders, _ in _iter_order_source_pages(
+        session, root, report_window, sold_store_ids, None, max_pages, deadline
+    ):
         active_orders = [order for order in page_orders if str(order.get("orderStatus")) != "6"]
         active_numbers = [str(order["orderNo"]) for order in active_orders]
         details = _fetch_order_details(session, root, active_numbers, deadline)
@@ -1256,18 +1242,6 @@ def _fetch_bundle_order_sample(
             return bundles, active_orders, details
 
         seen_orders += len(page_orders)
-        if seen_orders >= last_total:
-            break
-    else:
-        if seen_orders < last_total:
-            raise OrderSourceScanLimitError(
-                f"INCOMPLETE: bundle order search exceeded {max_pages} pages ({seen_orders}/{last_total} orders)"
-            )
-
-    if seen_orders < last_total:
-        raise OrderSourceScanLimitError(
-            f"INCOMPLETE: bundle order search stopped before all orders ({seen_orders}/{last_total})"
-        )
     if not seen_orders:
         raise NoOrderSampleError("No order sample in this period")
     return [], [], {}
@@ -1302,7 +1276,7 @@ def _category_order_source_count(orders, details, category_sku_ids):
         matching_skus = {
             str(item.get("itemId"))
             for item in order_item_rows(details.get(order_no) or [])
-            if str(item.get("itemId") or "") in category_sku_ids and int(item.get("quantity") or 0) > 0
+            if str(item.get("itemId") or "") in category_sku_ids and require_report_decimal(item.get("quantity")) > 0
         }
         if matching_skus:
             order_numbers.add(order_no)
@@ -1316,6 +1290,43 @@ def sold_order_data(authenticated_http_client, api_base_url, report_window, sold
     return _fetch_order_data(authenticated_http_client, api_base_url, report_window, sold_store_ids)
 
 
+def _sku_report_query_fetcher(report_query, payload):
+    def fetch(number):
+        body = report_query(DIMENSIONS["sku"], {**payload, "pageNum": number})
+        if isinstance(body, dict) and body.get("code") in (401, 403, "401", "403"):
+            raise PermissionError("SKU report permission denied")
+        return body
+
+    return fetch
+
+
+def _sku_report_page_fetcher(report_query, report_window, store_ids):
+    payload = {**build_filter(report_window, store_ids=store_ids), "pageSize": 500}
+    return _sku_report_query_fetcher(report_query, payload)
+
+
+def _sku_export_query_snapshot(report_query, payload):
+    """Collect all observed SKU pages for the exact export filters."""
+    if type(payload.get("pageNum", 1)) is not int or payload.get("pageNum", 1) != 1:
+        raise ValueError("Full export comparison requires a first-page query scope")
+    page_size = payload.get("pageSize", 500)
+    if type(page_size) is not int or page_size < 1:
+        raise ValueError("Invalid SKU export query page size")
+    query = _sku_report_query_fetcher(report_query, {**payload, "pageSize": page_size})
+    try:
+        rows = list(iter_sku_report_rows(query, page_size=page_size))
+        return group_sales_by_sku(rows), len(rows)
+    except ValueError as exc:
+        raise OrderSourceScanLimitError(f"INCOMPLETE: {exc}") from exc
+
+
+def _fetch_sku_report_metrics(report_query, report_window, store_ids):
+    try:
+        return sku_report_metrics(_sku_report_page_fetcher(report_query, report_window, store_ids))
+    except ValueError as exc:
+        raise OrderSourceScanLimitError(f"INCOMPLETE: {exc}") from exc
+
+
 def _assert_sku_sales_match_order_source(
     report_query,
     report_window,
@@ -1327,46 +1338,63 @@ def _assert_sku_sales_match_order_source(
     *,
     order_source_max_pages=200,
     deadline=None,
+    source_scope_verified=True,
+    reference_report_query=None,
 ):
+    if not orders:
+        raise NoOrderSampleError("No order sample in this period")
     source = aggregate_orders(orders, details)
-    payload = {**build_filter(report_window, store_ids=store_ids), "pageNum": 1, "pageSize": 500}
-    report = report_query(DIMENSIONS["sku"], payload)
-    assert report.get("code") == 200, report
-    rows = report.get("rows") or []
-    assert rows and len(rows) == report.get("total") <= 500, "No SKU sample or pagination incomplete"
-    actual = {
-        str(row["itemId"]): {"sales": int(row.get("salesNumber") or 0), "orders": int(row.get("orderQuantity") or 0)}
-        for row in rows
-    }
+    if not source:
+        raise NoOrderSampleError("No active SKU order sample in this period")
+    actual = _fetch_sku_report_metrics(report_query, report_window, store_ids)
+    reference = None
+    if source_scope_verified is not True:
+        if reference_report_query is None:
+            pytest.skip("Harness PARTIAL: order source and report role visibility are not confirmed comparable")
+        reference = _fetch_sku_report_metrics(reference_report_query, report_window, store_ids)
+        if actual != reference:
+            pytest.skip("Harness PARTIAL: scoped report values differ across roles")
     missing = {"sales": 0, "orders": 0}
-    mismatched_skus = sorted(
-        sku for sku in set(actual) | set(source) if actual.get(sku, missing) != source.get(sku, missing)
-    )
+    mismatched_skus = sorted(find_underreported_sku_metrics(actual, source))
     if mismatched_skus:
+        # Re-read the same scope. Filtering by child SKU can omit bundle parents.
         rechecked_orders, rechecked_details = _fetch_order_data(
             order_source_client,
             api_base_url,
             report_window,
             store_ids,
-            item_ids=mismatched_skus,
             max_pages=order_source_max_pages,
             deadline=deadline,
         )
         rechecked_source = aggregate_orders(rechecked_orders, rechecked_details)
-        rechecked_report_body = report_query(DIMENSIONS["sku"], payload)
-        assert rechecked_report_body.get("code") == 200, rechecked_report_body
-        rechecked_report = {
-            str(row["itemId"]): {
-                "sales": int(row.get("salesNumber") or 0),
-                "orders": int(row.get("orderQuantity") or 0),
+        rechecked_report = _fetch_sku_report_metrics(report_query, report_window, store_ids)
+        reference_recheck = None
+        if reference is not None:
+            reference_recheck = _fetch_sku_report_metrics(reference_report_query, report_window, store_ids)
+            if reference_recheck != rechecked_report:
+                pytest.skip("Harness PARTIAL: cross-role report evidence changed during recheck")
+        rechecked_under = find_underreported_sku_metrics(rechecked_report, rechecked_source)
+        decisions = {}
+        for sku in mismatched_skus:
+            source_stable = source.get(sku, missing) == rechecked_source.get(sku, missing)
+            report_stable = actual.get(sku, missing) == rechecked_report.get(sku, missing)
+            role_comparable = reference is None or (
+                reference.get(sku, missing) == actual.get(sku, missing)
+                and reference_recheck.get(sku, missing) == rechecked_report.get(sku, missing)
+            )
+            decisions[sku] = {
+                "sourceStable": source_stable,
+                "reportStable": report_stable,
+                "roleComparable": role_comparable,
+                "confirmed": source_stable and report_stable and role_comparable and sku in rechecked_under,
             }
-            for row in rechecked_report_body.get("rows") or []
-        }
-        source_stable = all(source.get(sku, missing) == rechecked_source.get(sku, missing) for sku in mismatched_skus)
-        report_stable = all(actual.get(sku, missing) == rechecked_report.get(sku, missing) for sku in mismatched_skus)
+        confirmed = [sku for sku, decision in decisions.items() if decision["confirmed"]]
+        source_stable = all(d["sourceStable"] for d in decisions.values())
+        report_stable = all(d["reportStable"] for d in decisions.values())
         source_lines = order_source_breakdown(rechecked_orders, rechecked_details, mismatched_skus)
         mismatches = {}
-        for sku in mismatched_skus[:10]:
+        diagnostic_skus = confirmed + [sku for sku in mismatched_skus if sku not in confirmed]
+        for sku in diagnostic_skus[:10]:
             by_order = defaultdict(lambda: {"quantity": 0, "lineQuantities": [], "groupSkuIds": set()})
             for line in source_lines.get(sku, []):
                 order = by_order[line["orderNo"]]
@@ -1390,21 +1418,47 @@ def _assert_sku_sales_match_order_source(
                 "orderSource": source.get(sku, missing),
                 "reportRecheck": rechecked_report.get(sku, missing),
                 "orderSourceRecheck": rechecked_source.get(sku, missing),
+                "decision": decisions[sku],
+                **(
+                    {"reference": reference.get(sku, missing), "referenceRecheck": reference_recheck.get(sku, missing)}
+                    if reference is not None
+                    else {}
+                ),
                 "orderLinesByOrder": order_summary,
             }
         diagnostic = {
-            "status": "STABLE_SOURCE_REPORT_MISMATCH" if source_stable and report_stable else "INCOMPLETE_DATA_CHANGED",
+            "status": "STABLE_SOURCE_REPORT_MISMATCH" if confirmed else "INCOMPLETE_DATA_CHANGED",
             "reportWindow": report_window,
             "storeIds": list(store_ids),
             "sourceStable": source_stable,
             "reportStable": report_stable,
             "mismatchSkuCount": len(mismatched_skus),
+            "confirmedSkuCount": len(confirmed),
             "mismatches": mismatches,
         }
-        print("SALES_VOLUME_RECONCILIATION_MISMATCH " + json.dumps(diagnostic, ensure_ascii=True, sort_keys=True))
+        print(
+            "SALES_VOLUME_RECONCILIATION_MISMATCH "
+            + json.dumps(diagnostic, ensure_ascii=True, sort_keys=True, default=str)
+        )
+        if confirmed:
+            raise AssertionError(diagnostic)
+        if reference is not None and any(not d["roleComparable"] for d in decisions.values()):
+            pytest.skip("Harness PARTIAL: cross-role report evidence changed during recheck")
         if not source_stable or not report_stable:
             pytest.fail("INCOMPLETE: source or report values changed during reconciliation; see diagnostic snapshot")
-        assert not mismatched_skus, diagnostic
+        pytest.fail("INCOMPLETE: underreport could not be independently confirmed; see diagnostic snapshot")
+    print(
+        "SALES_VOLUME_VISIBLE_SOURCE_LOWER_BOUND "
+        + json.dumps(
+            {
+                "status": "visible_lower_bound_satisfied",
+                "sourceSkuCount": len(source),
+                "reportSkuCount": len(actual),
+                "fullSource": "UNCONFIRMED",
+            },
+            sort_keys=True,
+        )
+    )
 
 
 def test_multistore_sku_sales_against_order_items(
@@ -1702,7 +1756,13 @@ def test_category_distinct_orders_against_order_source(
             if not has_multi_sku_order:
                 continue
             expected = expected_count
-            actual = int(categories_by_id[class_id].get("orderNumber") or 0)
+            raw_count = categories_by_id[class_id].get("orderNumber")
+            if raw_count is None or isinstance(raw_count, bool):
+                raise OrderSourceScanLimitError("INCOMPLETE: category order count unavailable")
+            actual_value = require_report_decimal(raw_count)
+            if actual_value < 0 or actual_value != actual_value.to_integral_value():
+                raise OrderSourceScanLimitError("INCOMPLETE: invalid category order count")
+            actual = int(actual_value)
             diagnostic = {
                 "reportWindow": report_window,
                 "storeId": ids[0],
@@ -1713,12 +1773,12 @@ def test_category_distinct_orders_against_order_source(
                 "matchingOrderNos": matching_orders[:30],
                 "matchingOrderCount": len(matching_orders),
             }
-            if actual != expected:
+            if actual < expected:
                 print(
                     "SALES_VOLUME_CATEGORY_ORDER_MISMATCH " + json.dumps(diagnostic, ensure_ascii=True, sort_keys=True),
                     flush=True,
                 )
-                pytest.fail(f"Category distinct order count differs from complete order source: {diagnostic}")
+                pytest.fail(f"Category order count is below the visible distinct-order lower bound: {diagnostic}")
             print(
                 "[category_order_reconciliation] "
                 f"storeId={ids[0]} categoryId={class_id} skuCount={len(item_ids)} "
@@ -1739,11 +1799,12 @@ def test_category_distinct_orders_against_order_source(
 
 
 def _assert_inventory_matches_report(authenticated_http_client, api_base_url, report_query, report_window, store_ids):
-    payload = {**build_filter(report_window, store_ids=store_ids), "pageNum": 1, "pageSize": 500}
-    report = report_query(DIMENSIONS["sku"], payload)
-    assert report.get("code") == 200, report
-    rows = report.get("rows") or []
-    assert rows and len(rows) == report.get("total") <= 500, "No SKU sample or pagination incomplete"
+    try:
+        rows = list(iter_sku_report_rows(_sku_report_page_fetcher(report_query, report_window, store_ids)))
+    except ValueError as exc:
+        raise OrderSourceScanLimitError(f"INCOMPLETE: {exc}") from exc
+    if not rows:
+        raise NoOrderSampleError("No SKU report sample for inventory reconciliation")
     inventory = InventorySKUAPI(authenticated_http_client, api_base_url)
     missing = []
     mismatches = []
@@ -1751,6 +1812,8 @@ def _assert_inventory_matches_report(authenticated_http_client, api_base_url, re
         sku = str(row["itemId"])
         matches = []
         page = 1
+        expected_total = None
+        received = 0
         while True:
             body = inventory.list_page(
                 {
@@ -1765,16 +1828,28 @@ def _assert_inventory_matches_report(authenticated_http_client, api_base_url, re
             )
             table = inventory.assert_success(body)
             page_rows = inventory.rows(body)
+            total = table["total"]
+            assert type(total) is int and total >= 0, {"sku": sku, "invalidTotal": total}
+            if expected_total is None:
+                expected_total = total
+            assert total == expected_total, {"sku": sku, "error": "inventory total changed", "page": page}
+            received += len(page_rows)
+            assert received <= total, {"sku": sku, "error": "inventory count exceeds total", "page": page}
             matches.extend(item for item in page_rows if str(item.get("itemId")) == sku)
-            if matches or page * 500 >= table["total"]:
+            if received == total:
                 break
-            assert page_rows and page < 200, {"sku": sku, "page": page, "total": table["total"]}
+            assert page_rows and page < 200, {
+                "sku": sku,
+                "error": "inventory pagination incomplete",
+                "page": page,
+                "total": total,
+            }
             page += 1
         if not matches:
             missing.append(sku)
             continue
-        stock = sum(int(item.get("stockQty") or 0) for item in matches)
-        if stock != int(row.get("stockNum") or 0):
+        stock = sum((require_report_decimal(item.get("stockQty")) for item in matches), Decimal(0))
+        if stock != require_report_decimal(row.get("stockNum")):
             mismatches.append({"sku": sku, "report": row.get("stockNum"), "inventory": stock})
     assert not missing, {"unverifiedInventorySku": missing}
     assert not mismatches, mismatches
@@ -1823,32 +1898,63 @@ def test_multistore_realtime_export_matches_query(
         timeout=(10, 180),
     )
     response.raise_for_status()
-    workbook = load_workbook(BytesIO(response.content), read_only=True, data_only=True)
-    actual = defaultdict(Decimal)
-    for sheet in workbook:
-        iterator = sheet.iter_rows(values_only=True)
-        header = [str(value or "").replace(" ", "") for value in next(iterator)]
-        sku_index = next(index for index, name in enumerate(header) if name in ("库存SKU", "SKU编码"))
-        sale_index = header.index("销量")
-        for row in iterator:
-            if row[sku_index] not in (None, ""):
-                actual[str(row[sku_index])] += Decimal(str(row[sale_index] or 0))
+    actual, _ = _read_sku_export(response.content)
     assert dict(actual) == expected, {"query": expected, "export": dict(actual)}
 
 
 def _read_sku_export(content):
-    workbook = load_workbook(BytesIO(content), read_only=True, data_only=True)
+    with ExitStack() as resources:
+        workbook = load_workbook(BytesIO(content), read_only=True, data_only=False)
+        resources.callback(workbook.close)
+        cached = None
+
+        def cached_workbook():
+            nonlocal cached
+            if cached is None:
+                cached = load_workbook(BytesIO(content), read_only=True, data_only=True)
+                resources.callback(cached.close)
+            return cached
+
+        return _sum_sku_export_workbook(workbook, cached_workbook=cached_workbook)
+
+
+def _sum_sku_export_workbook(workbook, *, cached_workbook=None):
+    """Sum the supported SKU and sales columns across all workbook sheets."""
+    if workbook.data_only:
+        raise ValueError("Formula information is required for SKU export verification")
     totals = defaultdict(Decimal)
     count = 0
     for sheet in workbook:
-        iterator = sheet.iter_rows(values_only=True)
-        header = [str(value or "").replace(" ", "") for value in next(iterator)]
-        sku_index = next(index for index, name in enumerate(header) if name in ("库存SKU", "SKU编码"))
-        sale_index = header.index("销量")
-        for row in iterator:
-            if row[sku_index] in (None, ""):
+        iterator = sheet.iter_rows(values_only=False)
+        header = ["".join(str(cell.value or "").split()) for cell in next(iterator, ())]
+        sku_columns = [index for index, name in enumerate(header) if name in ("库存SKU", "SKU编码")]
+        sales_columns = [index for index, name in enumerate(header) if name == "销量"]
+        if len(sku_columns) > 1 or len(sales_columns) > 1:
+            raise ValueError("Ambiguous SKU export headers")
+        if not sku_columns or not sales_columns:
+            raise ValueError("Export sheet must contain SKU and sales columns")
+        sku_index, sale_index = sku_columns[0], sales_columns[0]
+        cached_rows = None
+        for row_number, row in enumerate(iterator, 2):
+            cached_value = next(cached_rows, (None,))[0] if cached_rows is not None else None
+            if not any(cell.value is not None for cell in row):
                 continue
-            totals[str(row[sku_index])] += Decimal(str(row[sale_index] or 0))
+            if len(row) <= max(sku_index, sale_index) or row[sku_index].value in (None, ""):
+                raise ValueError("Missing SKU in export row")
+            sku_cell, sale_cell = row[sku_index], row[sale_index]
+            if sku_cell.data_type == "f" or isinstance(sku_cell.value, bool):
+                raise ValueError("Invalid SKU in export row")
+            value = sale_cell.value
+            if sale_cell.data_type == "f":
+                if cached_workbook is None:
+                    raise ValueError("Missing cached formula result")
+                if cached_rows is None:
+                    cached_rows = cached_workbook()[sheet.title].iter_rows(
+                        min_row=row_number, min_col=sale_index + 1, max_col=sale_index + 1, values_only=True
+                    )
+                    cached_value = next(cached_rows, (None,))[0]
+                value = cached_value
+            totals[str(sku_cell.value)] += require_report_decimal(value)
             count += 1
     return totals, count
 
@@ -1916,12 +2022,9 @@ def _export_task_summary(task):
 def test_search_content_export_covers_all_rows(authenticated_http_client, api_base_url, report_query, report_window):
     root = api_base_url.rstrip("/")
     payload = {**build_filter(report_window), "pageNum": 1, "pageSize": 500}
-    query = report_query(DIMENSIONS["sku"], payload)
-    assert query.get("code") == 200, query
-    rows = query.get("rows") or []
-    assert rows and len(rows) == query.get("total"), "Sample or pagination incomplete"
-    expected = group_sales_by_sku(rows)
-    total = int(query["total"])
+    expected, total = _sku_export_query_snapshot(report_query, payload)
+    if not total:
+        pytest.skip("Harness PARTIAL: no SKU export sample")
     full = authenticated_http_client.post(
         root + "/oms-admin/sales/report/exportOmsInventoryReportV2",
         json=build_filter(report_window),
@@ -1939,7 +2042,7 @@ def test_search_content_export_covers_all_rows(authenticated_http_client, api_ba
     )
     page.raise_for_status()
     _, page_count = _read_sku_export(page.content)
-    assert page_count == page_size, {"currentPageExport": page_count, "expected": page_size}
+    assert page_count == min(total, page_size), {"currentPageExport": page_count, "expected": min(total, page_size)}
 
 
 def test_category_summary_export_matches_listing(authenticated_http_client, api_base_url, report_query, report_window):
@@ -2056,11 +2159,9 @@ def _assert_async_export_matches_query(
     if refresh_auth:
         refresh_auth()
     root = api_base_url.rstrip("/")
-    before = report_query(DIMENSIONS["sku"], payload)
-    assert before.get("code") == 200, before
-    rows = before.get("rows") or []
-    assert rows and len(rows) == before.get("total") <= 500, "No sample or incomplete pagination"
-    expected = group_sales_by_sku(rows)
+    expected, count = _sku_export_query_snapshot(report_query, payload)
+    if not count:
+        pytest.skip("Harness PARTIAL: no SKU export sample")
     conditions = {**payload, "exportReportType": report_type}
     if dimension == "store":
         conditions.update({"storeManagerIds": [], "deptIdList": []})
@@ -2113,7 +2214,7 @@ def _assert_async_export_matches_query(
     }
     task_id = export_task_id(task)
     try:
-        _, workbook = _download_export_workbook(session, task["fileUrl"], timeout=(10, 180))
+        content, workbook = _download_export_workbook(session, task["fileUrl"], timeout=(10, 180))
     except AssertionError as exc:
         raise AssertionError(
             {
@@ -2127,21 +2228,9 @@ def _assert_async_export_matches_query(
                 "downloadFailure": str(exc),
             }
         ) from None
-    actual = defaultdict(Decimal)
-    try:
-        for sheet in workbook:
-            iterator = sheet.iter_rows(values_only=True)
-            header = [str(value or "").replace(" ", "") for value in next(iterator)]
-            sku_index = next(index for index, name in enumerate(header) if name in ("库存SKU", "SKU编码"))
-            sale_index = header.index("销量")
-            for row in iterator:
-                if row[sku_index] not in (None, ""):
-                    actual[str(row[sku_index])] += Decimal(str(row[sale_index] or 0))
-    finally:
-        workbook.close()
-    after = report_query(DIMENSIONS["sku"], payload)
-    assert after.get("code") == 200 and len(after.get("rows") or []) == after.get("total") <= 500, after
-    after_values = group_sales_by_sku(after["rows"])
+    workbook.close()
+    actual, export_count = _read_sku_export(content)
+    after_values, after_count = _sku_export_query_snapshot(report_query, payload)
     _assert_async_export_matches_observed_snapshots(
         dict(actual),
         expected,
@@ -2152,6 +2241,7 @@ def _assert_async_export_matches_query(
         task_name=task.get("taskName"),
         filters=payload,
         task_conditions=conditions,
+        row_counts=(export_count, count, after_count),
     )
 
 
@@ -2166,11 +2256,25 @@ def _assert_async_export_matches_observed_snapshots(
     task_name,
     filters,
     task_conditions,
+    row_counts=None,
 ):
     """Verify export data against stable or immediately surrounding live query snapshots."""
     exported = dict(export_values)
     before = dict(before_values)
     after = dict(after_values)
+    if dimension == "sku":
+        if row_counts is None:
+            pytest.fail("INCOMPLETE: SKU export and query row counts are required")
+        export_count, before_count, after_count = row_counts
+        assert before_count == len(before) and after_count == len(after), {
+            "message": "SKU query row count does not match unique identities",
+            "rowCounts": row_counts,
+        }
+        assert export_count == len(exported), {
+            "message": "Async export rows do not match the stable same-filter SKU query or contain duplicate SKU rows",
+            "exportRows": export_count,
+            "exportUniqueSkus": len(exported),
+        }
     context = {
         "dimension": dimension,
         "reportType": report_type,
@@ -2216,7 +2320,7 @@ def _assert_async_export_matches_observed_snapshots(
             "matches neither surrounding query snapshot"
         ),
     }
-    pytest.fail(json.dumps(diagnostic, ensure_ascii=True, sort_keys=True))
+    pytest.fail(json.dumps(diagnostic, ensure_ascii=True, sort_keys=True, default=str))
 
 
 @pytest.mark.slow

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import time
+import uuid
 from pathlib import Path
 
 import openpyxl
@@ -15,6 +16,7 @@ from playwright.sync_api import Page
 from modules.auto_test.facades.sales_order_facade import SalesOrderFacade
 from modules.auto_test.pages.sales_order_export_page import SalesOrderExportPage
 from modules.auto_test.pages.sales_order_page import SalesOrderPage
+from modules.trae_test.utils.runtime_paths import runtime_dir
 
 ORDER_RE = re.compile(r"SO\d{14,}")
 DEFAULT_BASELINE = Path(".runtime/reports/sales_order_export_baseline.local.json")
@@ -400,7 +402,7 @@ class TestSalesOrderExportAllTemplates:
         print(f"Found export templates: {templates}")
         assert templates, "No export templates were found"
 
-        output_dir = Path(".runtime/downloads") / "sales_order_all_templates"
+        output_dir = runtime_dir("downloads") / "sales_order_all_templates" / uuid.uuid4().hex
         output_dir.mkdir(parents=True, exist_ok=True)
         failures: list[dict] = []
         for index, template in enumerate(templates, start=1):
@@ -419,6 +421,15 @@ class TestSalesOrderExportAllTemplates:
                 or validation["cell_errors"]
                 or validation["row_count"] == 0
             ):
-                failures.append({"template": template, **validation})
+                failures.append(
+                    {
+                        "template": template,
+                        "row_count": validation["row_count"],
+                        "missing_order_count": len(validation["missing_orders"]),
+                        "unexpected_order_count": len(validation["unexpected_orders"]),
+                        "blank_headers": validation["blank_headers"],
+                        "cell_error_count": len(validation["cell_errors"]),
+                    }
+                )
 
         assert not failures, f"Export validation failed for templates: {failures}"

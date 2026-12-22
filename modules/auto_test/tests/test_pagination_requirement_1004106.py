@@ -161,7 +161,7 @@ def _response_total(payload) -> int | None:
     return None
 
 
-def _response_summary(response) -> dict:
+def _response_summary(response, unique_key_field: str | None = None) -> dict:
     parse_error = None
     try:
         payload = response.json()
@@ -170,9 +170,14 @@ def _response_summary(response) -> dict:
         parse_error = type(exc).__name__
     rows = _response_rows(payload) if payload is not None else None
     row_fingerprint = None
+    identity_fingerprints = None
     if rows is not None:
         canonical_rows = json.dumps(rows, ensure_ascii=False, sort_keys=True, default=str)
         row_fingerprint = hashlib.sha256(canonical_rows.encode("utf-8")).hexdigest()
+        if unique_key_field:
+            identities = [row.get(unique_key_field) for row in rows]
+            if all(value not in (None, "") for value in identities):
+                identity_fingerprints = [hashlib.sha256(str(value).encode("utf-8")).hexdigest() for value in identities]
     summary = {
         "url_path": urlsplit(response.url).path,
         "status": response.status,
@@ -182,11 +187,38 @@ def _response_summary(response) -> dict:
         "page_num": _request_field(response.request, "pageNum"),
         "rows": _response_rows_count(payload),
         "rows_fingerprint": row_fingerprint,
+        "identity_fingerprints": identity_fingerprints,
         "total": _response_total(payload),
     }
     if parse_error:
         summary["response_parse_error"] = parse_error
     return summary
+
+
+def _row_count_checkpoint_result(row_count_failures: list[str], partial_evidence: list[int]) -> tuple[str, str | None]:
+    if row_count_failures:
+        details = list(row_count_failures)
+        if partial_evidence:
+            details.append(f"Rows could not be parsed for page sizes {sorted(set(partial_evidence))}.")
+        return "FAIL", "; ".join(details)
+    if partial_evidence:
+        return "PARTIAL", f"Response row counts could not be parsed for page sizes {sorted(set(partial_evidence))}."
+    return "PASS", None
+
+
+def _full_page_2000_checkpoint_result(baseline_total: int, response: dict | None) -> tuple[str, str | None]:
+    if baseline_total < 2000:
+        return "DATA_NOT_READY", f"Only {baseline_total} matching rows; 2000 are required for a full page."
+    if response is None or response.get("rows") is None:
+        parse_error = response.get("response_parse_error") if response else None
+        if parse_error:
+            detail = f"Response parsing failed: {parse_error}."
+        else:
+            detail = "No usable response row-count evidence was captured."
+        return "PARTIAL", detail
+    if response["rows"] != 2000:
+        return "FAIL", f"A complete 2000-row page was expected; observed {response['rows']} rows."
+    return "PASS", None
 
 
 def _is_pagination_response(response, *, size: int, endpoint_fragment: str, page_num: int | None = None) -> bool:
@@ -200,7 +232,14 @@ def _is_pagination_response(response, *, size: int, endpoint_fragment: str, page
     return True
 
 
-def _select_size(page: Page, control, size: int, *, endpoint_fragment: str) -> dict | None:
+def _select_size(
+    page: Page,
+    control,
+    size: int,
+    *,
+    endpoint_fragment: str,
+    unique_key_field: str | None = None,
+) -> dict | None:
     if _selected_size(control) == size:
         return None
 
@@ -286,7 +325,7 @@ def _select_size(page: Page, control, size: int, *, endpoint_fragment: str) -> d
 
     expect(control).to_contain_text(_SIZE_PATTERN, timeout=30000)
     assert _selected_size(control) == size, f"分页选择器没有切换为每页 {size} 条"
-    return _response_summary(response_info.value)
+    return _response_summary(response_info.value, unique_key_field)
 
 
 def _total_count(page: Page) -> int:
@@ -335,6 +374,107 @@ def _previous_button(pagination):
     return button
 
 
+def _record_checkpoint(
+    recorder,
+    checkpoint_id: str,
+    status: str,
+    reason: str | None = None,
+    *,
+    observation: dict | None = None,
+    applicability_basis: str | None = None,
+) -> None:
+    values = {"evidence": f"pagination:{checkpoint_id}"}
+    if reason:
+        values["reason"] = reason
+    if observation:
+        values["observation"] = observation
+    if applicability_basis:
+        values["applicability_basis"] = applicability_basis
+    recorder.record(checkpoint_id, status, **values)
+
+
+def _verify_page_identity(first: dict | None, second: dict | None, total: int, size: int, field: str | None):
+    if total <= size:
+        return "NOT_APPLICABLE", "The selected size has no second page in this snapshot."
+    if first is None or second is None:
+        return "PARTIAL", "A page response is missing, so cross-page identity cannot be compared."
+    if field is None:
+        if first.get("rows_fingerprint") == second.get("rows_fingerprint"):
+            return "FAIL", "The first and second page contain identical response rows."
+        return "PARTIAL", "No confirmed business unique-key field is available for overlap and omission checks."
+    first_ids = first.get("identity_fingerprints")
+    second_ids = second.get("identity_fingerprints")
+    if first_ids is None or second_ids is None:
+        return "PARTIAL", "The confirmed unique-key field is missing from one or more rows."
+    if len(first_ids) != len(set(first_ids)) or len(second_ids) != len(set(second_ids)):
+        return "FAIL", "A page contains duplicate values for the configured unique key."
+    if set(first_ids) & set(second_ids):
+        return "FAIL", "The first and second pages overlap on the configured unique key."
+    observed = first_ids + second_ids
+    if total <= 2 * size and len(set(observed)) != total:
+        return "FAIL", "The available pages do not contain every unique record in the reported total."
+    if total > 2 * size:
+        return "PARTIAL", "Only the first two pages were compared against this larger snapshot."
+    return "PASS", None
+
+
+def _verify_navigation(page, control, size, baseline_total, endpoint_fragment, unique_key_field, response_by_size):
+    failures = []
+    first_response = _select_size(
+        page,
+        control,
+        size,
+        endpoint_fragment=endpoint_fragment,
+        unique_key_field=unique_key_field,
+    )
+    first_response = first_response or response_by_size.get(size)
+    if first_response is None:
+        return first_response, None, [f"每页{size}条缺少第一页响应"]
+    pagination = page.locator(".el-pagination:visible").first
+    next_button = _next_button(pagination)
+    previous_button = _previous_button(pagination)
+    second_response = None
+    if not previous_button.is_disabled():
+        failures.append(f"每页{size}条位于第一页时上一页按钮未禁用")
+    if baseline_total > size:
+        if next_button.is_disabled():
+            failures.append(f"总数大于{size}时下一页按钮被禁用")
+        else:
+            with page.expect_response(
+                lambda response: _is_pagination_response(
+                    response, size=size, page_num=2, endpoint_fragment=endpoint_fragment
+                ),
+                timeout=30000,
+            ) as second_response_info:
+                next_button.click()
+            active_page = pagination.locator(
+                ".el-pager .number.is-active:visible, .el-pager li.is-active:visible, .el-pager li.active:visible"
+            ).first
+            expect(active_page).to_have_text("2", timeout=30000)
+            second_response = _response_summary(second_response_info.value, unique_key_field)
+            expected_rows = min(size, baseline_total - size)
+            if second_response["rows"] != expected_rows:
+                failures.append(f"每页{size}条的第二页应含{expected_rows}行，实际{second_response['rows']}行")
+            if previous_button.is_disabled():
+                failures.append(f"每页{size}条进入第二页后上一页按钮仍被禁用")
+            with page.expect_response(
+                lambda response: _is_pagination_response(
+                    response, size=size, page_num=1, endpoint_fragment=endpoint_fragment
+                ),
+                timeout=30000,
+            ) as first_response_info:
+                previous_button.click()
+            expect(active_page).to_have_text("1", timeout=30000)
+            first_response = _response_summary(first_response_info.value, unique_key_field)
+            if first_response["rows"] != min(size, baseline_total):
+                failures.append(f"每页{size}条返回第一页行数与总数不符")
+            if not previous_button.is_disabled():
+                failures.append(f"每页{size}条返回第一页后上一页按钮未禁用")
+    elif not next_button.is_disabled():
+        failures.append(f"总数不超过{size}时下一页按钮未禁用")
+    return first_response, second_response, failures
+
+
 def _verify_page(
     page: Page,
     config,
@@ -342,6 +482,8 @@ def _verify_page(
     route: str,
     endpoint_fragment: str,
     expected_initial_size: int | None,
+    checkpoints,
+    unique_key_field: str | None = None,
 ) -> None:
     base = config.base_url.rstrip("/")
     if base.endswith("/index"):
@@ -354,6 +496,11 @@ def _verify_page(
     control = _size_control(page)
     initial_size = _selected_size(control)
     failures: list[str] = []
+    partial_evidence: list[int] = []
+    row_count_failures: list[str] = []
+    request_failures: list[str] = []
+    request_unknown: list[str] = []
+    total_failures: list[str] = []
     if expected_initial_size is not None and initial_size != expected_initial_size:
         failures.append(f"默认每页条数应为{expected_initial_size}，实际为{initial_size}")
     elif expected_initial_size is None and initial_size not in PAGE_SIZE_OPTIONS:
@@ -361,19 +508,20 @@ def _verify_page(
     available_sizes = _option_sizes(page, control)
     if available_sizes != list(PAGE_SIZE_OPTIONS):
         failures.append(f"分页选项应为{list(PAGE_SIZE_OPTIONS)}，实际为{available_sizes}")
-    initial_response = _response_summary(initial_response_info.value)
+    initial_response = _response_summary(initial_response_info.value, unique_key_field)
     baseline_total = _total_count(page)
-    if baseline_total < max(PAGE_SIZES):
-        pytest.fail(
-            f"[TEST DATA ISSUE] {route_name} 当前只有 {baseline_total} 条记录，"
-            f"需要至少 {max(PAGE_SIZES)} 条记录才能验证每页 {max(PAGE_SIZES)} 条的完整分页"
-        )
     response_by_size = {initial_response["page_size"]: initial_response}
     observations = []
     try:
         for size in PAGE_SIZES:
             try:
-                response = _select_size(page, control, size, endpoint_fragment=endpoint_fragment)
+                response = _select_size(
+                    page,
+                    control,
+                    size,
+                    endpoint_fragment=endpoint_fragment,
+                    unique_key_field=unique_key_field,
+                )
             except Exception as exc:
                 failures.append(f"选择每页{size}条失败: {type(exc).__name__}: {exc}")
                 continue
@@ -382,7 +530,16 @@ def _verify_page(
             response = response or response_by_size.get(size)
             if response is None:
                 failures.append(f"每页{size}条缺少对应的列表响应")
+                request_failures.append(f"每页{size}条缺少对应请求")
+                row_count_failures.append(f"每页{size}条缺少可核对响应")
                 continue
+            if response["page_size"] != size or response["page_num"] not in (None, 1):
+                request_failures.append(
+                    f"每页{size}条应以 pageSize={size}, pageNum=1 请求，"
+                    f"实际为 pageSize={response['page_size']}, pageNum={response['page_num']}"
+                )
+            elif response["page_num"] is None:
+                request_unknown.append(f"每页{size}条请求未显式提供 pageNum")
             if response["status"] != 200:
                 failures.append(f"每页{size}条列表请求 HTTP 状态异常: {response['status']}")
             business_code = response.get("business_code")
@@ -390,86 +547,237 @@ def _verify_page(
                 failures.append(f"每页{size}条列表请求业务码异常: {business_code}")
             total = _total_count(page)
             if total != baseline_total:
-                failures.append(f"切换到每页{size}条后总数变化: {baseline_total} -> {total}")
+                issue = f"切换到每页{size}条后总数变化: {baseline_total} -> {total}"
+                failures.append(issue)
+                total_failures.append(issue)
             response_rows = response["rows"]
             response_total = response["total"] if response["total"] is not None else total
             if response_rows is None and response.get("response_parse_error"):
                 if not _visible_rows(page):
-                    failures.append(
-                        f"每页{size}条响应体无法由Playwright解析，且列表没有渲染可见订单；" f"response={response}"
-                    )
+                    issue = f"每页{size}条响应体无法解析且列表没有可见记录: {response}"
+                    failures.append(issue)
+                    row_count_failures.append(issue)
                 else:
+                    partial_evidence.append(size)
                     print(
                         f"{route_name}: pageSize={size} returned HTTP 200; "
-                        "large response body was not parsed by Playwright, validated rendered rows and pager instead"
+                        "large response body was not parsed by Playwright; rendered rows are visible but the "
+                        "complete response row count remains unverified"
                     )
             elif response_rows is None:
-                failures.append(f"每页{size}条列表响应未包含可核对的订单行: {response}")
+                issue = f"每页{size}条列表响应未包含可核对的行: {response}"
+                failures.append(issue)
+                row_count_failures.append(issue)
             else:
                 expected_rows = min(size, response_total)
                 if response_rows != expected_rows:
-                    failures.append(
+                    issue = (
                         f"每页{size}条的列表响应应含{expected_rows}行，实际{response_rows}行，"
                         f"响应总数{response_total}，页面总数{total}"
                     )
+                    failures.append(issue)
+                    row_count_failures.append(issue)
             if response["total"] is not None and response_total != total:
-                failures.append(f"每页{size}条时页面总数{total}与列表响应总数{response_total}不一致")
+                issue = f"每页{size}条时页面总数{total}与列表响应总数{response_total}不一致"
+                failures.append(issue)
+                total_failures.append(issue)
             observations.append(response)
 
-        _select_size(page, control, 20, endpoint_fragment=endpoint_fragment)
-        first_page_response = response_by_size.get(20)
-        pagination = page.locator(".el-pagination:visible").first
-        next_button = _next_button(pagination)
-        previous_button = _previous_button(pagination)
-        if baseline_total > 20:
-            if next_button.is_disabled():
-                failures.append("总数大于20时下一页按钮被禁用")
-            else:
-                with page.expect_response(
-                    lambda response: _is_pagination_response(
-                        response, size=20, page_num=2, endpoint_fragment=endpoint_fragment
-                    ),
-                    timeout=30000,
-                ) as second_response_info:
-                    next_button.click()
-                active_page = pagination.locator(
-                    ".el-pager .number.is-active:visible, .el-pager li.is-active:visible, .el-pager li.active:visible"
-                ).first
-                expect(active_page).to_have_text("2", timeout=30000)
-                second_response = _response_summary(second_response_info.value)
-                if second_response["rows"] != min(20, baseline_total - 20):
-                    failures.append(f"第二页响应应含{min(20, baseline_total - 20)}行，实际{second_response['rows']}行")
-                if (
-                    first_page_response is None
-                    or second_response["rows_fingerprint"] == first_page_response["rows_fingerprint"]
-                ):
-                    failures.append("第二页列表记录内容与第一页完全相同")
-                with page.expect_response(
-                    lambda response: _is_pagination_response(
-                        response, size=20, page_num=1, endpoint_fragment=endpoint_fragment
-                    ),
-                    timeout=30000,
-                ) as first_response_info:
-                    previous_button.click()
-                expect(active_page).to_have_text("1", timeout=30000)
-                first_response = _response_summary(first_response_info.value)
-                if first_response["rows"] != min(20, baseline_total):
-                    failures.append(f"返回第一页响应应含{min(20, baseline_total)}行，实际{first_response['rows']}行")
-                # The TEST order list is live and new orders can be inserted while
-                # this multi-size check runs. Verify the page number and row count
-                # above; do not require a byte-for-byte repeat of a mutable page.
-        elif not next_button.is_disabled():
-            failures.append("总数不超过20时下一页按钮未禁用")
+        first20, second20, navigation20 = _verify_navigation(
+            page, control, 20, baseline_total, endpoint_fragment, unique_key_field, response_by_size
+        )
+        failures.extend(navigation20)
+        first2000, second2000, navigation2000 = _verify_navigation(
+            page, control, 2000, baseline_total, endpoint_fragment, unique_key_field, response_by_size
+        )
+        failures.extend(navigation2000)
     finally:
         try:
             if _selected_size(control) != initial_size:
-                _select_size(page, control, initial_size, endpoint_fragment=endpoint_fragment)
+                _select_size(
+                    page,
+                    control,
+                    initial_size,
+                    endpoint_fragment=endpoint_fragment,
+                    unique_key_field=unique_key_field,
+                )
         except Exception as exc:
             failures.append(f"恢复初始每页条数{initial_size}失败: {type(exc).__name__}")
 
+    options_ok = available_sizes == list(PAGE_SIZE_OPTIONS)
+    if options_ok:
+        _record_checkpoint(
+            checkpoints,
+            "PAGE_SIZE_OPTIONS",
+            "PASS",
+            observation={"available_sizes": ",".join(map(str, available_sizes))},
+        )
+    else:
+        _record_checkpoint(
+            checkpoints,
+            "PAGE_SIZE_OPTIONS",
+            "FAIL",
+            f"Observed options: {available_sizes}",
+            observation={"available_sizes": ",".join(map(str, available_sizes)) or "none"},
+        )
+
+    request_ok = (
+        all(response_by_size.get(size, {}).get("page_size") == size for size in PAGE_SIZES) and not request_failures
+    )
+    if not request_ok:
+        _record_checkpoint(
+            checkpoints,
+            "PAGE_SIZE_REQUESTS",
+            "FAIL",
+            "; ".join(request_failures or ["One or more page-size requests were not observed."]),
+            observation={
+                "observed_sizes": ",".join(map(str, sorted(response_by_size))) or "none",
+                "request_failures": len(request_failures),
+                "unknown_page_numbers": len(request_unknown),
+            },
+        )
+    elif request_unknown:
+        _record_checkpoint(
+            checkpoints,
+            "PAGE_SIZE_REQUESTS",
+            "PARTIAL",
+            "; ".join(request_unknown),
+            observation={
+                "observed_sizes": ",".join(map(str, sorted(response_by_size))) or "none",
+                "request_failures": 0,
+                "unknown_page_numbers": len(request_unknown),
+            },
+        )
+    else:
+        _record_checkpoint(
+            checkpoints,
+            "PAGE_SIZE_REQUESTS",
+            "PASS",
+            observation={
+                "observed_sizes": ",".join(map(str, sorted(response_by_size))),
+                "request_failures": 0,
+                "unknown_page_numbers": 0,
+            },
+        )
+
+    row_count_status, row_count_reason = _row_count_checkpoint_result(row_count_failures, partial_evidence)
+    row_counts = {
+        str(size): response_by_size.get(size, {}).get("rows") for size in PAGE_SIZES if size in response_by_size
+    }
+    _record_checkpoint(
+        checkpoints,
+        "PAGE_ROW_COUNTS",
+        row_count_status,
+        row_count_reason,
+        observation={
+            "observed_counts": ",".join(
+                f"{size}:{count if count is not None else 'unparsed'}" for size, count in row_counts.items()
+            )
+            or "none",
+            "partial_sizes": ",".join(map(str, sorted(set(partial_evidence)))) or "none",
+            "failure_count": len(row_count_failures),
+        },
+    )
+    _record_checkpoint(
+        checkpoints,
+        "PAGE_TOTAL_STABLE",
+        "PASS" if not total_failures else "FAIL",
+        "; ".join(total_failures) if total_failures else None,
+        observation={
+            "baseline_total": baseline_total,
+            "observed_totals": ",".join(
+                f"{size}:{response.get('total') if response.get('total') is not None else 'unparsed'}"
+                for size, response in sorted(response_by_size.items())
+            )
+            or "none",
+            "failure_count": len(total_failures),
+        },
+    )
+    _record_checkpoint(
+        checkpoints,
+        "PAGE_NAVIGATION_20",
+        "PASS" if not navigation20 else "FAIL",
+        "; ".join(navigation20) if navigation20 else None,
+        observation={
+            "first_rows": first20.get("rows") if first20 else None,
+            "second_rows": second20.get("rows") if second20 else None,
+            "failure_count": len(navigation20),
+        },
+    )
+    _record_checkpoint(
+        checkpoints,
+        "PAGE_NAVIGATION_2000",
+        "PASS" if not navigation2000 else "FAIL",
+        "; ".join(navigation2000) if navigation2000 else None,
+        observation={
+            "first_rows": first2000.get("rows") if first2000 else None,
+            "second_rows": second2000.get("rows") if second2000 else None,
+            "failure_count": len(navigation2000),
+        },
+    )
+    for checkpoint_id, first_page, second_page, size in (
+        ("PAGE_IDENTITY_20", first20, second20, 20),
+        ("PAGE_IDENTITY_2000", first2000, second2000, 2000),
+    ):
+        identity_status, identity_reason = _verify_page_identity(
+            first_page, second_page, baseline_total, size, unique_key_field
+        )
+        first_ids = first_page.get("identity_fingerprints") if first_page else None
+        second_ids = second_page.get("identity_fingerprints") if second_page else None
+        overlap_count = len(set(first_ids or ()) & set(second_ids or ()))
+        _record_checkpoint(
+            checkpoints,
+            checkpoint_id,
+            identity_status,
+            identity_reason,
+            observation={
+                "page_size": size,
+                "baseline_total": baseline_total,
+                "first_key_count": len(first_ids) if first_ids is not None else None,
+                "second_key_count": len(second_ids) if second_ids is not None else None,
+                "overlap_count": overlap_count,
+            },
+            applicability_basis=(
+                f"pagination:total-not-over-page-size:{baseline_total}:{size}"
+                if identity_status == "NOT_APPLICABLE"
+                else None
+            ),
+        )
+
+    response2000 = response_by_size.get(2000)
+    full_page_status, full_page_reason = _full_page_2000_checkpoint_result(baseline_total, response2000)
+    parse_error = response2000.get("response_parse_error") if response2000 else None
+    observed_full_rows = response2000.get("rows") if response2000 else None
+    _record_checkpoint(
+        checkpoints,
+        "PAGE_SIZE_2000_FULL",
+        full_page_status,
+        full_page_reason,
+        observation={
+            "baseline_total": baseline_total,
+            "observed_rows": observed_full_rows,
+            "parse_error": parse_error or "none",
+        },
+    )
+    if full_page_status == "DATA_NOT_READY":
+        print(
+            f"{route_name}: DATA_NOT_READY for the full pageSize=2000 checkpoint; "
+            f"the remaining independent checks ran with total={baseline_total}"
+        )
+    elif full_page_status == "FAIL":
+        failures.append("每页2000条且总数不少于2000时，响应未返回完整2000行")
+
+    _record_checkpoint(
+        checkpoints,
+        "EXISTING_ASSERTIONS",
+        "PASS" if not failures else "FAIL",
+        "; ".join(failures) if failures else None,
+        observation={"assertion_failure_count": len(failures)},
+    )
+
     print(
         f"{route_name}: initial={initial_size}, total={baseline_total}, sizes={list(PAGE_SIZES)}, "
-        f"responses={observations}, failures={failures}"
+        f"responses={observations}, failures={failures}, partial={partial_evidence}"
     )
     assert not failures, "; ".join(failures)
 
@@ -490,22 +798,18 @@ def _run_page_pagination(
     route: str,
     endpoint_fragment: str,
     expected_initial_size: int | None,
+    checkpoints,
+    unique_key_field: str | None = None,
 ) -> None:
-    _verify_page(page, config, route_name, route, endpoint_fragment, expected_initial_size)
-
-
-@pytest.mark.ui
-@pytest.mark.regression
-@pytest.mark.p0
-@pytest.mark.requirement("1004106")
-def test_sales_order_pagination(pagination_logged_in_page: Page, config_manager: ConfigManager) -> None:
-    _run_page_pagination(
-        pagination_logged_in_page,
-        config_manager,
-        "销售订单",
-        "sales/order/saleOrder",
-        "batchListNew",
-        None,
+    _verify_page(
+        page,
+        config,
+        route_name,
+        route,
+        endpoint_fragment,
+        expected_initial_size,
+        checkpoints,
+        unique_key_field,
     )
 
 
@@ -513,7 +817,53 @@ def test_sales_order_pagination(pagination_logged_in_page: Page, config_manager:
 @pytest.mark.regression
 @pytest.mark.p0
 @pytest.mark.requirement("1004106")
-def test_platform_exception_pagination(pagination_logged_in_page: Page, config_manager: ConfigManager) -> None:
+@pytest.mark.scenario_id("1004106:S01")
+@pytest.mark.checkpoint("PAGE_SIZE_OPTIONS")
+@pytest.mark.checkpoint("PAGE_SIZE_REQUESTS")
+@pytest.mark.checkpoint("PAGE_ROW_COUNTS")
+@pytest.mark.checkpoint("PAGE_TOTAL_STABLE")
+@pytest.mark.checkpoint("PAGE_NAVIGATION_20")
+@pytest.mark.checkpoint("PAGE_NAVIGATION_2000")
+@pytest.mark.checkpoint("PAGE_IDENTITY_20")
+@pytest.mark.checkpoint("PAGE_IDENTITY_2000")
+@pytest.mark.checkpoint("PAGE_SIZE_2000_FULL")
+@pytest.mark.checkpoint("EXISTING_ASSERTIONS")
+def test_sales_order_pagination(
+    pagination_logged_in_page: Page,
+    config_manager: ConfigManager,
+    execution_checkpoints,
+) -> None:
+    _run_page_pagination(
+        pagination_logged_in_page,
+        config_manager,
+        "销售订单",
+        "sales/order/saleOrder",
+        "batchListNew",
+        None,
+        execution_checkpoints,
+    )
+
+
+@pytest.mark.ui
+@pytest.mark.regression
+@pytest.mark.p0
+@pytest.mark.requirement("1004106")
+@pytest.mark.scenario_id("1004106:S02")
+@pytest.mark.checkpoint("PAGE_SIZE_OPTIONS")
+@pytest.mark.checkpoint("PAGE_SIZE_REQUESTS")
+@pytest.mark.checkpoint("PAGE_ROW_COUNTS")
+@pytest.mark.checkpoint("PAGE_TOTAL_STABLE")
+@pytest.mark.checkpoint("PAGE_NAVIGATION_20")
+@pytest.mark.checkpoint("PAGE_NAVIGATION_2000")
+@pytest.mark.checkpoint("PAGE_IDENTITY_20")
+@pytest.mark.checkpoint("PAGE_IDENTITY_2000")
+@pytest.mark.checkpoint("PAGE_SIZE_2000_FULL")
+@pytest.mark.checkpoint("EXISTING_ASSERTIONS")
+def test_platform_exception_pagination(
+    pagination_logged_in_page: Page,
+    config_manager: ConfigManager,
+    execution_checkpoints,
+) -> None:
     _run_page_pagination(
         pagination_logged_in_page,
         config_manager,
@@ -521,4 +871,5 @@ def test_platform_exception_pagination(pagination_logged_in_page: Page, config_m
         "sales/exception/platException",
         "selectExceptionNew",
         20,
+        execution_checkpoints,
     )

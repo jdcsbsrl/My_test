@@ -18,6 +18,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from modules.auto_test.core.pagination_contract import expected_rows_on_page  # noqa: E402
+
 ORDER_LIST_PATH = "/oms-admin/sales/order/batchListNew"
 ORDER_DETAILS_PATH = "/oms-admin/sales/orderItem/queryAllList"
 COUNTRY_DICT_PATH = "/system/dict/data/type/country"
@@ -188,7 +190,10 @@ def normalize_sort_value(
         if numeric_text.endswith("%"):
             numeric_text = numeric_text[:-1].strip()
         try:
-            return Decimal(numeric_text)
+            number = Decimal(numeric_text)
+            if not number.is_finite():
+                raise InvalidOperation
+            return number
         except InvalidOperation as exc:
             raise InvalidSortValue(f"数值字段包含无法解析的值: {text}") from exc
 
@@ -243,12 +248,15 @@ def extract_total_count(body: Mapping[str, Any]) -> int | None:
         table = data.get("tableDataInfo")
         if isinstance(table, dict):
             total = table.get("total")
-            try:
-                parsed = int(total)
-            except (TypeError, ValueError):
-                parsed = -1
-            if parsed >= 0:
-                return parsed
+            if total is None:
+                return None
+            if isinstance(total, bool):
+                raise SortAuditError("订单总数必须为非负整数")
+            if isinstance(total, int) and total >= 0:
+                return total
+            if isinstance(total, str) and total.strip().isascii() and total.strip().isdecimal():
+                return int(total.strip())
+            raise SortAuditError("订单总数必须为非负整数")
     return None
 
 
@@ -545,10 +553,26 @@ class SalesOrderSortAuditor:
         unmapped_samples: list[str] = []
         multi_sku_orders = 0
         missing_detail_orders = 0
+        segments: list[tuple[int, list[Any]]] = []
+        total_observations: list[dict[str, Any]] = []
+        page_evidence: list[dict[str, Any]] = []
+        page_row_mismatches: list[dict[str, Any]] = []
+        identities: set[str] = set()
+        duplicate_count = missing_identity_count = 0
+        read_error: str | None = None
+        stop_reason = "page_budget"
 
         def consume_rows(rows: Sequence[Mapping[str, Any]]) -> None:
             nonlocal row_count, invalid_count, unmapped_count
-            nonlocal multi_sku_orders, missing_detail_orders
+            nonlocal multi_sku_orders, missing_detail_orders, duplicate_count, missing_identity_count
+            for row in rows:
+                key = row_order_number(row)
+                if key is None:
+                    missing_identity_count += 1
+                elif key in identities:
+                    duplicate_count += 1
+                else:
+                    identities.add(key)
             row_count += len(rows)
             if field.detail_key:
                 order_numbers = [number for number in (row_order_number(row) for row in rows) if number]
@@ -566,6 +590,10 @@ class SalesOrderSortAuditor:
                 values.extend(page_candidates[selected])
             else:
                 for row in rows:
+                    if field.response_key not in row:
+                        invalid_count += 1
+                        values.append(None)
+                        continue
                     raw_value = row.get(field.response_key)
                     try:
                         normalized = normalize_sort_value(field, raw_value, country_codes, store_names, channel_names)
@@ -583,30 +611,97 @@ class SalesOrderSortAuditor:
                         continue
                     values.append(normalized)
 
-        for page_num in range(1, self.max_pages + 1):
-            rows, page_total = self._query_page(field, direction, page_num)
+        def read_page(number: int) -> bool:
+            nonlocal page_count, total_count, read_error, stop_reason
+            try:
+                rows, page_total = self._query_page(field, direction, number)
+                before = len(values)
+                consume_rows(rows)
+            except (OSError, SortAuditError, ValueError) as exc:
+                read_error = type(exc).__name__
+                stop_reason = "read_error"
+                return False
             page_count += 1
-            sampled_pages.append(page_num)
-            if page_total is not None:
+            sampled_pages.append(number)
+            total_observations.append({"page": number, "total": page_total, "rows": len(rows)})
+            expected = expected_rows_on_page(page_total, number, self.page_size) if page_total is not None else None
+            if expected is not None and len(rows) != expected:
+                page_row_mismatches.append(
+                    {
+                        "page": number,
+                        "total": page_total,
+                        "expected_rows": expected,
+                        "actual_rows": len(rows),
+                        "reason": "too_few_rows" if len(rows) < expected else "too_many_rows",
+                    }
+                )
+            keys = [row_order_number(row) for row in rows]
+            present_keys = {key for key in keys if key is not None}
+            page_evidence.append(
+                {
+                    "total": page_total,
+                    "keys": present_keys,
+                    "missing_identity": None in keys,
+                    "duplicate_identity": len(present_keys) < sum(key is not None for key in keys),
+                    "row_count_mismatch": expected is not None and len(rows) != expected,
+                }
+            )
+            if page_total is not None and total_count is None:
                 total_count = page_total
-            if not rows:
+            segments.append((number, values[before:]))
+            return bool(rows)
+
+        for page_num in range(1, self.max_pages + 1):
+            if not read_page(page_num):
+                if not read_error:
+                    stop_reason = "empty_page"
                 break
-            consume_rows(rows)
-            if len(rows) < self.page_size:
+            if len(segments[-1][1]) < self.page_size:
+                stop_reason = "short_page"
                 break
             if total_count is not None and page_num * self.page_size >= total_count:
+                stop_reason = "reported_total"
                 break
 
-        if total_count:
+        if total_count and not read_error:
             last_page = (total_count - 1) // self.page_size + 1
             if last_page not in sampled_pages:
-                tail_rows, page_total = self._query_page(field, direction, last_page)
-                page_count += 1
-                sampled_pages.append(last_page)
-                if page_total is not None:
-                    total_count = page_total
-                if tail_rows:
-                    consume_rows(tail_rows)
+                read_page(last_page)
+
+        totals_changed = len({item["total"] for item in total_observations}) > 1
+        pagination_contradiction = bool(page_row_mismatches)
+        inversions = []
+        boundary_inversions = 0
+        comparable_change_pairs = 0
+        unconfirmed_boundaries: list[dict[str, Any]] = []
+        for index, (number, segment) in enumerate(segments):
+            nonnull = [value for value in segment if value is not None]
+            inversions.extend(compare_values(nonnull, direction))
+            comparable_change_pairs += sum(a != b for a, b in zip(nonnull, nonnull[1:]))
+            if index:
+                previous_number, previous = segments[index - 1]
+                if number != previous_number + 1:
+                    continue
+                left, right = page_evidence[index - 1], page_evidence[index]
+                reasons = []
+                if left["total"] != right["total"]:
+                    reasons.append("total_changed")
+                if left["missing_identity"] or right["missing_identity"]:
+                    reasons.append("missing_identity")
+                if left["duplicate_identity"] or right["duplicate_identity"] or left["keys"] & right["keys"]:
+                    reasons.append("duplicate_identity")
+                if left["row_count_mismatch"] or right["row_count_mismatch"]:
+                    reasons.append("page_row_count_mismatch")
+                if not previous or not segment or previous[-1] is None or segment[0] is None:
+                    reasons.append("boundary_value_unavailable")
+                if reasons:
+                    unconfirmed_boundaries.append({"pages": [previous_number, number], "reasons": reasons})
+                    continue
+                pair = [previous[-1], segment[0]]
+                comparable_change_pairs += pair[0] != pair[1]
+                if compare_values(pair, direction):
+                    boundary_inversions += 1
+                    inversions.append((pair[0], pair[1]))
 
         result = {
             "field": field.label,
@@ -617,13 +712,36 @@ class SalesOrderSortAuditor:
             "sampled_pages": sampled_pages,
             "row_count": row_count,
             "total_count": total_count,
-            "coverage_percent": (round(row_count * 100 / total_count, 4) if total_count else None),
+            "coverage_percent": (
+                round(row_count * 100 / total_count, 4)
+                if total_count
+                and not totals_changed
+                and not pagination_contradiction
+                and not duplicate_count
+                and not missing_identity_count
+                and row_count <= total_count
+                else None
+            ),
             "nonnull_count": sum(value is not None for value in values),
             "null_count": sum(value is None for value in values),
             "distinct_count": len({value for value in values if value is not None}),
             "inversions": 0,
             "inversion_examples": [],
             "status": "pending",
+            "scope": "observed_pages",
+            "full_result_ordering": "UNCONFIRMED",
+            "snapshot_stability": "not_verifiable_read_only",
+            "total_observations": total_observations,
+            "total_changed": totals_changed,
+            "pagination_contradiction": pagination_contradiction,
+            "page_row_mismatches": page_row_mismatches,
+            "comparable_change_pairs": comparable_change_pairs,
+            "unconfirmed_boundaries": unconfirmed_boundaries,
+            "duplicate_order_count": duplicate_count,
+            "missing_identity_count": missing_identity_count,
+            "boundary_inversions": boundary_inversions,
+            "stop_reason": stop_reason,
+            "read_error": read_error,
         }
 
         if field.detail_key:
@@ -655,6 +773,19 @@ class SalesOrderSortAuditor:
             result["nonnull_after_blank_count"] = selected_eval["nonnull_after_blank_count"]
             return result
 
+        if inversions and field.value_kind not in {"text", "name", "store", "channel"}:
+            result.update(
+                status="fail_nonmonotonic",
+                inversions=len(inversions),
+                inversion_examples=[
+                    {"previous": format_value(a), "current": format_value(b)} for a, b in inversions[:5]
+                ],
+            )
+            return result
+        if read_error:
+            result["status"] = "request_error"
+            result["error"] = read_error
+            return result
         if unmapped_count:
             result["status"] = (
                 "inconclusive_unmapped_country"
@@ -671,10 +802,25 @@ class SalesOrderSortAuditor:
             return result
 
         evaluated = evaluate_ordered_values(values, direction)
+        # Only compare boundaries between consecutive observed pages.
+        evaluated["inversions"] = len(inversions)
+        evaluated["inversion_examples"] = [
+            {"previous": format_value(a), "current": format_value(b)} for a, b in inversions[:5]
+        ]
+        if inversions:
+            evaluated["status"] = "fail_nonmonotonic"
+        elif comparable_change_pairs:
+            evaluated["status"] = "pass"
+        elif evaluated["distinct_count"] >= 2:
+            evaluated["status"] = "inconclusive_insufficient_variation"
         result.update(evaluated)
+        if evaluated["null_count"] and not inversions:
+            result["status"] = "inconclusive_null_ordering"
+            result["null_ordering"] = "unconfirmed"
         if field.value_kind in {"text", "name", "store", "channel"}:
-            if evaluated["null_ordering"] == "fail":
-                result["status"] = "fail_null_not_last"
+            if evaluated["null_count"]:
+                result["status"] = "inconclusive_null_ordering"
+                result["null_ordering"] = "unconfirmed"
                 result["inversions"] = None
                 result["inversion_examples"] = []
             elif not evaluated["status"].startswith("inconclusive_insufficient"):
@@ -685,6 +831,10 @@ class SalesOrderSortAuditor:
                     "数据库使用 en_US.utf8 文本排序；Python Unicode 顺序不能作为正确性依据，"
                     "需要数据库 collation oracle 才能确认字符串单调性。"
                 )
+        if (duplicate_count or missing_identity_count) and result["status"] == "pass":
+            result["status"] = "inconclusive_order_identity"
+        if (totals_changed or pagination_contradiction) and result["status"] == "pass":
+            result["status"] = "inconclusive_snapshot_changed"
         return result
 
     def run(
@@ -705,19 +855,42 @@ class SalesOrderSortAuditor:
         country_codes: dict[str, str] = {}
         store_names: dict[str, str] = {}
         channel_names: dict[str, str] = {}
-        if any(field.value_kind == "country" for field in selected_fields):
-            country_codes = self._load_country_codes()
-        if any(field.value_kind == "store" for field in selected_fields):
-            store_names = self._load_store_names()
-        if any(field.value_kind == "channel" for field in selected_fields):
-            channel_names = self._load_channel_names()
+        catalog_errors: dict[str, str] = {}
+        for kind, loader in (
+            ("country", self._load_country_codes),
+            ("store", self._load_store_names),
+            ("channel", self._load_channel_names),
+        ):
+            if not any(field.value_kind == kind for field in selected_fields):
+                continue
+            try:
+                mapping = loader()
+            except (OSError, SortAuditError, ValueError) as exc:
+                catalog_errors[kind] = type(exc).__name__
+                continue
+            if kind == "country":
+                country_codes = mapping
+            elif kind == "store":
+                store_names = mapping
+            else:
+                channel_names = mapping
 
         results: list[dict[str, Any]] = []
         for field_index, field in enumerate(selected_fields, start=1):
             field_results: list[dict[str, Any]] = []
             for direction in selected_directions:
                 try:
-                    result = self._audit_direction(field, direction, country_codes, store_names, channel_names)
+                    if field.value_kind in catalog_errors:
+                        result = {
+                            "field": field.label,
+                            "direction": direction,
+                            "order_by_column": field.order_by_column,
+                            "status": "inconclusive_catalog_unavailable",
+                            "error": catalog_errors[field.value_kind],
+                            "full_result_ordering": "UNCONFIRMED",
+                        }
+                    else:
+                        result = self._audit_direction(field, direction, country_codes, store_names, channel_names)
                 except Exception as exc:
                     result = {
                         "field": field.label,
@@ -750,7 +923,7 @@ class SalesOrderSortAuditor:
             "directions": list(selected_directions),
             "paused_fields": list(PAUSED_REGRESSION_FIELDS) if using_default_scope else [],
             "sku_aggregation": self.sku_aggregation,
-            "null_ordering_asserted": True,
+            "null_ordering_asserted": False,
             "country_dictionary_entries": len({code for code in country_codes.values()}),
             "store_name_dictionary_entries": len(store_names),
             "channel_name_dictionary_entries": len(channel_names),
@@ -867,11 +1040,11 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
     lines.extend(["", "## 判定口径", ""])
     lines.extend(
         [
-            "- PASS：按对应字段的业务排序键抽样后单调，且观察到的空值位于末尾。",
+            "- PASS：已观察的可比较排序值单调；全量排序仍需独立证明。",
             "- WARNING：缺少快照键、名称/字典映射、有效样本、数据库文本 collation oracle，或本次 API/认证请求不可用；这不是确认缺陷，也不阻断 CI。",
-            "- FAIL：存在可复现的排序值逆序或空值未压尾；审计进程返回非零，但排序审计 CI job 仍为非阻断报告任务。",
+            "- FAIL：存在可复现的排序值逆序；审计进程返回非零，但排序审计 CI job 仍为非阻断报告任务。",
             "- SKU 编码和平台 SKU 使用订单明细中的 min/max 值仅作诊断；冻结快照排序键未透出时，不把诊断结果冒充最终判定。",
-            "- 店铺、物流渠道和物流单号等文本字段遵循数据库 en_US.utf8 collation；未复刻该规则时不使用 Python Unicode 码点序判 PASS/FAIL，但仍核验空值是否置后。",
+            "- 店铺、物流渠道和物流单号等文本字段遵循数据库 en_US.utf8 collation；未复刻该规则时不使用 Python Unicode 码点序判 PASS/FAIL，空值顺序需单独确认。",
             "",
         ]
     )
