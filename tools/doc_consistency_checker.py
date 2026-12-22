@@ -236,6 +236,12 @@ class DocConsistencyChecker:
         plan = "tools/plan_to_html.py"
         portfolio = "tools/test_portfolio.py"
         dependencies = {
+            "requirement_knowledge": [
+                "tools/requirement_knowledge.py",
+                plan,
+                portfolio,
+                "tests/unit/test_requirement_knowledge.py",
+            ],
             "requirement_space": ["tools/requirement_space.py"],
             "requirement_history": ["tools/requirement_history.py", plan, "tests/unit/test_plan_to_html.py"],
             "case_design": [design, "tests/unit/test_case_design.py"],
@@ -278,6 +284,42 @@ class DocConsistencyChecker:
                             self._warning("DOC_METADATA", f"较大改动，请复核 {field} 字段", path)
             tracked = set(git("ls-files", "-z").split("\0"))
             workflow = ".github/workflows/ci-cd.yml"
+            try:
+                imports = git(
+                    "grep",
+                    "--cached",
+                    "-IlzE",
+                    r"^[[:space:]]*(from|import)[[:space:]]+modules[.]auto_test([.]account_manager|[[:space:]]+import[[:space:]]+account_manager)",
+                    "--",
+                    "*.py",
+                )
+            except subprocess.CalledProcessError as exc:
+                if exc.returncode != 1:
+                    raise
+                imports = ""
+            sources = sorted(path for path in imports.split(chr(0)) if path.endswith(".py") and path in tracked)
+            if sources or "modules/auto_test/account_manager.py" in tracked:
+                provider = sources[0] if sources else "modules/auto_test/account_manager.py"
+                for dep in (
+                    "configs/accounts.yaml",
+                    "modules/auto_test/account_manager.py",
+                    "tools/account_manager.py",
+                    "tests/unit/test_account_manager.py",
+                    "tests/e2e/test_account_offline.py",
+                    "tests/unit/conftest.py",
+                ):
+                    if dep not in tracked:
+                        self._issue("INDEX_DEPENDENCY", f"暂存区缺少 {dep}", provider)
+            fixture = "tests/unit/conftest.py"
+            if (
+                not checkout
+                and fixture in git("diff", "--cached", "--name-only", "--", fixture).splitlines()
+                and fixture in git("diff", "--name-only", "--", fixture).splitlines()
+            ):
+                self._warning("INDEX_PARTIAL_FIXTURE", "单测夹具尚有未暂存修改，请对照工作树确认隔离规则", fixture)
+            retriever = "modules/trae_test/utils/knowledge_retriever.py"
+            if retriever in tracked and fixture not in tracked:
+                self._issue("INDEX_DEPENDENCY", f"暂存区缺少 {fixture}", retriever)
             offline = "tests/e2e/test_portfolio_offline.py"
             if workflow in tracked and offline in git("show", ":" + workflow) and offline not in tracked:
                 self._issue("INDEX_DEPENDENCY", f"暂存区缺少 {offline}", workflow)
@@ -323,6 +365,7 @@ class DocConsistencyChecker:
                 "tools/test_portfolio.py",
                 "tools/requirement_history.py",
                 "tools/requirement_space.py",
+                "tools/requirement_knowledge.py",
                 "tools/case_generator_cli.py",
                 "tools/report_generator.py",
             ):

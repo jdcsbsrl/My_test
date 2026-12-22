@@ -205,7 +205,9 @@ class TestPlanAuditor:
     def _check_path(self, path: Path, result: AuditResult, context: dict) -> None:
         normalized = path.as_posix()
         match = re.search(r"(?:^|/)workspace/(\d{8})/([^/]+)$", normalized, re.IGNORECASE)
-        named = re.search(r"(?:^|/)workspace/需求/([0-9]{4})/[0-9]+_[^/]+/测试计划\.md$", normalized)
+        named = re.search(
+            r"(?:^|/)workspace/需求/([0-9]{4})/(?:\1[0-9]{4}-[0-9]{8}/)?[0-9]+_[^/]+/测试计划\.md$", normalized
+        )
         if not match and not named:
             result.add_error("TEST_PLAN_PATH_INVALID", "测试计划须放入需求目录或兼容日期目录", normalized)
         elif match:

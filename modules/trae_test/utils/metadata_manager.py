@@ -160,7 +160,11 @@ class MetadataManager:
             result.update(success=False, error=f"知识库原始目录不存在: {original_dir}")
             return result
 
-        previous = self.load_registry() or {}
+        try:
+            previous = self.load_registry() or {}
+        except (OSError, ValueError) as exc:
+            result.update(success=False, error=f"注册表异常，保留原文件，修复需单独授权（{type(exc).__name__}）")
+            return result
         previous_count = len(previous.get("files", {}))
 
         registry = {
@@ -230,10 +234,17 @@ class MetadataManager:
 
     def load_registry(self) -> dict[str, Any] | None:
         """加载文件注册表"""
-        if os.path.exists(self.registry_path):
-            with open(self.registry_path, encoding="utf-8") as f:
-                return json.load(f)
-        return None
+        from .metadata_repository import validate_registry_data
+
+        try:
+            with open(self.registry_path, encoding="utf-8-sig") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            if os.path.lexists(self.registry_path):
+                raise ValueError("注册表链接无效")
+            return None
+        validate_registry_data(data)
+        return data
 
     def get_files_by_tag(self, tag: str) -> list[dict[str, Any]]:
         """根据标签查询文件列表"""

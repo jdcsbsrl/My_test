@@ -460,8 +460,52 @@ class ProjectStructureAuditor:
                 date_dirs.append(item)
 
         named = Path(workspace_path) / "需求"
-        if not date_dirs and named.is_dir() and any(named.glob("[0-9][0-9][0-9][0-9]/*_*")):
-            return
+        if named.is_dir():
+            if __package__ or __name__ != "__main__":
+                from tools import requirement_space as space
+            else:
+                import requirement_space as space
+            seen = set()
+            has_period = False
+            for year in named.iterdir():
+                if not year.is_dir() or year.is_symlink():
+                    continue
+                for child in year.iterdir():
+                    if not child.is_dir() or child.is_symlink():
+                        continue
+                    if not re.fullmatch(r"[0-9]{4}", year.name) or not re.fullmatch(
+                        r"(?:[0-9]+_.+|[0-9]{8}-[0-9]{8})", child.name
+                    ):
+                        self.issues.append(
+                            dict(
+                                type="invalid_requirement_directory",
+                                path=str(child),
+                                message="无法识别归档年份或需求层级",
+                            )
+                        )
+                    elif re.fullmatch(r"[0-9]{8}-[0-9]{8}", child.name):
+                        try:
+                            space.validate_iteration(child)
+                            has_period = True
+                        except ValueError:
+                            self.issues.append(
+                                dict(
+                                    type="invalid_requirement_directory",
+                                    path=str(child),
+                                    message="迭代日期、起始年或双周周期错误",
+                                )
+                            )
+                    for folder in ([child] if "_" in child.name else child.iterdir()):
+                        if folder.is_symlink() or not folder.is_dir() or not re.fullmatch(r"[0-9]+_.+", folder.name):
+                            continue
+                        number = folder.name.partition("_")[0]
+                        if number in seen:
+                            self.issues.append(
+                                dict(type="duplicate_requirement", path=str(folder), message=f"需求 {number} 目录重复")
+                            )
+                        seen.add(number)
+            if not date_dirs and (seen or has_period or self.issues):
+                return
         if date_dirs:
             print(f"  [OK] 找到 {len(date_dirs)} 个日期目录")
             for date_dir in sorted(date_dirs, reverse=True)[:5]:

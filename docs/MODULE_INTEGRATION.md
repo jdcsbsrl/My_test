@@ -21,7 +21,7 @@ CaseGenerationService
 AuditGateway + ReleaseQualityGate
     │
     ├── 诊断和审核结果 → .runtime/reports/
-    ├── 最终 Excel → workspace/YYYYMMDD/
+    ├── 最终 Excel → 编号需求按产物规范进入迭代目录，无编号兼容 workspace/YYYYMMDD/
     └── --register → data/private/case_registry.sqlite3
 
 用例登记表 + script_id
@@ -142,7 +142,7 @@ python tools/run_regression.py --env test --case-id CASE-ID --execute
 - 知识库只能通过 `KnowledgeRetriever` API 访问；
 - 不得直接按路径读取知识库原始 JSON；
 - 真实凭证和业务数据保存在被忽略的本地配置或 `data/private/`；
-- 最终 Excel 只写入 `workspace/YYYYMMDD/`；
+- 最终 Excel 按编号归档。有编号的需求按产物规范进入迭代目录，无编号兼容 `workspace/YYYYMMDD/`；
 - 中间 JSON、评分轨迹、审核结果和回归报告只写入 `.runtime/`；
 - `workspace/` 中的历史交付和登记表历史版本不得自动清理；
 - 常规自动化执行只允许经批准的 TEST/UAT 测试端点；生产数据专项任务只有在当前任务明确要求时，才可走 [PROJECT_RULES.md](PROJECT_RULES.md) 规定的专用只读流程，不能通过常规回归入口执行。`test_env` 是部分入口支持的测试配置档，不代表独立业务环境，正式回归入口仅接受 `test`、`uat`。

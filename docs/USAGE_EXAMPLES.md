@@ -40,7 +40,7 @@ python tools/case_generator_cli.py generate `
   --register
 ```
 
-最终 Excel 写入 `workspace/YYYYMMDD/`，生成诊断和审核信息写入 `.runtime/reports/`。
+最终 Excel 按编号归档。有编号的需求按产物规范进入迭代目录，无编号兼容 `workspace/YYYYMMDD/`，生成诊断和审核信息写入 `.runtime/reports/`。
 
 ## 2. 查看和维护用例版本
 
@@ -103,7 +103,7 @@ python tools/scan_sensitive_artifacts.py
 
 ### Q：输出文件在哪里？
 
-最终测试用例位于 `workspace/YYYYMMDD/`；中间 JSON、评分轨迹、审核报告和临时 Excel 位于 `.runtime/`。
+最终测试用例按编号归档。有编号的需求按产物规范进入迭代目录，无编号兼容 `workspace/YYYYMMDD/`；中间 JSON、评分轨迹、审核报告和临时 Excel 位于 `.runtime/`。
 
 ## 相关文档
 

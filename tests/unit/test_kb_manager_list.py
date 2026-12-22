@@ -964,3 +964,119 @@ def test_process_all_cli_passes_strict_and_vector_options(monkeypatch):
 
     assert kb_manager.main() == 0
     assert captured == {"sync_vector": True, "strict_rules": True}
+
+
+@pytest.mark.parametrize("content", [None, "{", '{"files": []}'])
+@pytest.mark.parametrize("command", ["process", "process-all", "vector"])
+def test_registry_guard_before_writes(tmp_path, monkeypatch, content, command):
+    from modules.trae_test.utils.path_utils import PathManager
+
+    monkeypatch.setattr(PathManager, "_kb_base_dir", str(tmp_path))
+    path = tmp_path / "metadata/file_registry.json"
+    if content is not None:
+        path.parent.mkdir()
+        path.write_text(content, encoding="utf8")
+    source = tmp_path / "rule.json"
+    source.write_text("{}", encoding="utf8")
+    before = set(tmp_path.rglob("*"))
+    calls = []
+    monitor = SimpleNamespace(
+        process_file_complete=lambda _: calls.append("process") or {"success": True},
+        scan_all_files=lambda: calls.append("scan") or {},
+    )
+    monkeypatch.setattr(kb_manager, "KnowledgeBaseMonitor", lambda: monitor)
+    monkeypatch.setattr(kb_manager, "JSONFileSplitter", lambda: None)
+    monkeypatch.setattr(kb_manager, "IndexBuilderV3", lambda: None)
+    monkeypatch.setattr(kb_manager, "SemanticIndexer", lambda: pytest.fail("vector write"))
+    manager = KnowledgeBaseManager()
+    manager._sync_secondary_indexes = lambda: calls.append("indexes") or {"success": True}
+    if command == "process":
+        result = manager.process_file(str(source))
+    elif command == "process-all":
+        result = manager.process_all()
+    else:
+        result = manager.sync_vector_file(str(source))
+    assert not calls, (calls, result)
+    assert not result["success"] and "注册表" in result["error"] and "授权" in result["error"]
+    assert set(tmp_path.rglob("*")) == before
+    if content is not None:
+        assert path.read_text(encoding="utf8") == content
+
+
+@pytest.mark.parametrize("command", ["process", "process-all"])
+def test_cli_missing_registry_no_component_initialization(tmp_path, monkeypatch, capsys, command):
+    from modules.trae_test.utils.path_utils import PathManager
+
+    monkeypatch.setattr(PathManager, "_kb_base_dir", str(tmp_path))
+    for name in ("KnowledgeBaseMonitor", "JSONFileSplitter", "IndexBuilderV3", "SemanticIndexer"):
+        monkeypatch.setattr(kb_manager, name, lambda: pytest.fail("premature initialization"))
+    args = ["kb_manager", command]
+    if command == "process":
+        source = tmp_path / "demo.json"
+        source.write_text("{}", encoding="utf8")
+        args.extend(["--file", str(source)])
+    monkeypatch.setattr(sys, "argv", args)
+    assert kb_manager.main() == 1
+    assert "注册表缺失" in capsys.readouterr().out
+    assert not (tmp_path / "metadata").exists()
+
+
+def test_registry_guard_rechecks_cached_manager(tmp_path, monkeypatch):
+    from modules.trae_test.utils.path_utils import PathManager
+
+    monkeypatch.setattr(PathManager, "_kb_base_dir", str(tmp_path))
+    path = tmp_path / "metadata/file_registry.json"
+    path.parent.mkdir()
+    path.write_text('{"files": {}}', encoding="utf8")
+    manager = KnowledgeBaseManager()
+    assert manager.retriever.list_available_files() == []
+    manager.monitor = SimpleNamespace(process_file_complete=lambda _: {"success": True})
+    manager._sync_secondary_indexes = lambda: {"success": True}
+    assert manager.process_file("demo.json")["success"]
+    path.write_text("{", encoding="utf8")
+    assert manager.process_file("demo.json")["component"] == "registry"
+
+
+def test_explicit_initialization_unblocks_same_manager(tmp_path, monkeypatch):
+    from modules.trae_test.utils.path_utils import PathManager
+
+    monkeypatch.setattr(PathManager, "_kb_base_dir", str(tmp_path))
+    source = tmp_path / "data/original/demo.json"
+    source.parent.mkdir(parents=True)
+    source.write_text("{}", encoding="utf8")
+    manager = KnowledgeBaseManager()
+    assert manager.process_file(str(source))["component"] == "registry"
+    kb_manager.KnowledgeRetriever(read_only=False)
+    assert "demo" in manager.retriever.list_available_files()
+    manager.monitor = SimpleNamespace(process_file_complete=lambda _: {"success": True})
+    manager._sync_secondary_indexes = lambda: {"success": True}
+    assert manager.process_file(str(source))["retriever_refresh"]["success"]
+
+
+@pytest.mark.parametrize("content", ['{"files":[]}', "{", '{"files":{"broken":false}}', None])
+def test_guard_all_write_entries(tmp_path, monkeypatch, content):
+    from modules.trae_test.utils.path_utils import PathManager
+    from modules.trae_test.utils.metadata_manager import MetadataManager
+
+    monkeypatch.setattr(PathManager, "_kb_base_dir", str(tmp_path))
+    original = tmp_path / "data/original"
+    original.mkdir(parents=True)
+    src = tmp_path / "demo.md"
+    src.write_text("demo", encoding="utf8")
+    metadata = MetadataManager(str(tmp_path))
+    path = tmp_path / "metadata/file_registry.json"
+    if content is not None:
+        path.write_text(content, encoding="utf8")
+    manager = KnowledgeBaseManager()
+    manager.monitor = SimpleNamespace(ORIGINAL_DIR=str(original))
+    assert manager.split_file(str(src), force=True)["component"] == "registry"
+    assert manager.index_file(str(src))["component"] == "registry"
+    if content is not None:
+        assert manager.migrate_file(str(src))["component"] == "registry"
+        assert not metadata.scan_and_register_all()["success"]
+        assert path.read_text(encoding="utf8") == content
+        assert not list(original.iterdir())
+    else:
+        manager.process_file = lambda _: {"success": True}
+        assert manager.migrate_file(str(src))["success"]
+        assert path.is_file()

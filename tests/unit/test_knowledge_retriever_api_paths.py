@@ -429,6 +429,9 @@ def test_index_chunk_cache_file_management_and_stats(tmp_path):
     assert retriever.get_all_chunks("A", max_chunks=2) == [{"chunk_index": 0}, {"chunk_index": 1}]
     assert retriever.get_chunk_by_id("A", 1) == {"chunk_index": 1}
     assert retriever.load_aggregated_data("A") == {"all": True}
+    with pytest.raises(PermissionError):
+        retriever.add_file("new.json")
+    retriever.read_only = False
     assert retriever.add_file("new.json", auto_process=False)["op"] == "add"
     assert retriever.update_file("new.json", auto_process=True)["op"] == "update"
     stats = retriever.get_retrieval_stats()

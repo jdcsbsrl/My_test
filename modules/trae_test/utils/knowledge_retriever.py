@@ -1,6 +1,6 @@
 """知识库检索工具 v3.0 - 基于元数据标签的现代化检索实现"""
 
-import glob as glob_mod
+from pathlib import Path
 import gzip
 import hashlib
 import json
@@ -63,10 +63,13 @@ LIFECYCLE_STATUSES = frozenset({"draft", "active", "deprecated", "superseded"})
 class KnowledgeRetriever:
     """知识库检索工具 v3.0 - 基于元数据标签的检索实现"""
 
-    def __init__(self, api_version: str = "auto"):
+    read_only = True
+
+    def __init__(self, api_version: str = "auto", *, read_only: bool = True):
         """初始化知识库检索工具
 
         Args:
+            read_only: 禁止文件维护及注册表自动重建，缺失或损坏时抛出读取异常。
             api_version: API版本，支持 "auto", "3.0.0"
         """
         self.knowledge_base_dir = PathManager.get_kb_base_dir()
@@ -81,7 +84,8 @@ class KnowledgeRetriever:
         self._file_repository = FileRepository(self.knowledge_base_dir)
         self._metadata_repository = MetadataRepository(self.knowledge_base_dir)
         self._rule_extractor = BusinessRuleExtractor()
-        self._file_manager = FileManagementService()
+        self.read_only = read_only
+        self._file_manager = None if read_only else FileManagementService()
 
         self._registry: dict[str, Any] | None = None
         self._file_cache: dict[str, Any] = {}
@@ -101,15 +105,20 @@ class KnowledgeRetriever:
 
     # ── 内部辅助方法 ─────────────────────────────────────────────
 
+    @staticmethod
+    def validate_registry() -> None:
+        """严格检查磁盘上的当前注册表，不使用缓存，也不创建或修复文件。"""
+        MetadataRepository(PathManager.get_kb_base_dir()).load_registry(strict=True)
+
     def _load_registry(self) -> None:
         """加载文件注册表 metadata/file_registry.json"""
-        if not os.path.exists(self.registry_path):
-            try:
-                from .metadata_manager import MetadataManager
+        self._registry = None
+        if not self.read_only and not os.path.lexists(self.registry_path):
+            from .metadata_manager import MetadataManager
 
-                MetadataManager(self.knowledge_base_dir).scan_and_register_all()
-            except Exception as e:
-                logger.warning("Failed to rebuild knowledge registry: %s", e)
+            result = MetadataManager(self.knowledge_base_dir).scan_and_register_all()
+            if not result or not result.get("success"):
+                raise ValueError("注册表初始化失败，未加载空注册表")
         self._metadata_repository.load_registry()
         self._registry = self._metadata_repository.get_registry()
         self._registry_last_loaded = time.time()
@@ -744,6 +753,8 @@ class KnowledgeRetriever:
         Returns:
             处理结果字典，包含 success、file_title、split_result、index_result 等字段
         """
+        if self.read_only:
+            raise PermissionError("只读检索禁止维护知识文件")
         return self._file_manager.add_file(
             file_path, auto_process, clear_caches_callback=self.clear_caches, load_registry_callback=self._load_registry
         )
@@ -761,6 +772,8 @@ class KnowledgeRetriever:
         Returns:
             处理结果字典
         """
+        if self.read_only:
+            raise PermissionError("只读检索禁止维护知识文件")
         return self._file_manager.update_file(
             file_path, auto_process, clear_caches_callback=self.clear_caches, load_registry_callback=self._load_registry
         )
@@ -1012,7 +1025,7 @@ class KnowledgeRetriever:
 
     # ── 倒排索引 ─────────────────────────────────────────────────
 
-    def search_historical_cases(self, keyword: str, top_k: int = 3) -> list[dict[str, Any]]:
+    def search_historical_cases(self, keyword: str, top_k: int = 3, *, requirement_id=None) -> list[dict[str, Any]]:
         """检索历史测试用例（双源：知识库JSON + workspace Excel）
 
         通过学习已有用例的步骤和预期结果中的高频模式，优化生成策略。
@@ -1025,6 +1038,14 @@ class KnowledgeRetriever:
             历史用例列表，每条包含 {steps, expected_result, source, case_name}
         """
         results: list[dict[str, Any]] = []
+
+        if top_k <= 0:
+            return []
+        if requirement_id is not None:
+            number = str(requirement_id)
+            if not number.isascii() or not number.isdigit():
+                raise ValueError("需求编号须为数字")
+            return self._search_workspace_excel(keyword, top_k, requirement_id=number)
 
         # ── 源1：知识库 JSON ──────────────────────────────────
         json_content = self._search_single_file(
@@ -1060,44 +1081,38 @@ class KnowledgeRetriever:
 
         return results[:top_k]
 
-    def _search_workspace_excel(self, keyword: str, top_k: int) -> list[dict[str, Any]]:
-        """从 workspace/YYYYMMDD/ 目录下最近30天的 Excel 中检索。"""
-        from datetime import datetime, timedelta
-
-        project_root = find_project_root(__file__)
-        workspace_dir = os.path.join(project_root, "workspace")
-
-        results: list[dict[str, Any]] = []
-        if not os.path.isdir(workspace_dir):
-            return results
-
-        cutoff = datetime.now() - timedelta(days=30)
-        keyword_lower = keyword.lower()
-
-        # 只扫描 workspace/YYYYMMDD/*.xlsx，日期目录下不再使用子目录。
+    def _search_workspace_excel(self, keyword, top_k, *, requirement_id=None):
+        """近期优先，未命中时扩大范围。指定编号直接查该需求所有时期。"""
         from .excel_generator import ExcelGenerator
+        from tools.requirement_space import historical_workbooks
+        from time import time
 
-        patterns = [os.path.join(workspace_dir, "[0-9]" * 8, "*.xlsx")]
-        excel_paths = sorted(
-            {path for pattern in patterns for path in glob_mod.iglob(pattern, recursive=True)},
-            reverse=True,
-        )
-        for excel_path in excel_paths:
+        root = Path(find_project_root(__file__)) / "workspace"
+        cutoff = time() - 30 * 86400
+        files = []
+        for path in historical_workbooks(root, requirement_id):
             try:
-                mod_time = datetime.fromtimestamp(os.path.getmtime(excel_path))
-                if mod_time < cutoff:
-                    continue  # 只读最近30天
+                files.append((path.stat().st_mtime, path))
             except OSError:
                 continue
-
-            cases = ExcelGenerator.read_excel_worksheet(excel_path)
+        results = []
+        recent_only = not requirement_id
+        for stamp, path in sorted(files, reverse=True):
+            if recent_only and stamp < cutoff:
+                if results:
+                    break
+                recent_only = False
+            try:
+                cases = ExcelGenerator.read_excel_worksheet(str(path))
+            except Exception:
+                logger.warning("无法读取历史用例 %s", path.name, exc_info=True)
+                continue
             for case in cases:
-                if keyword_lower in case["case_name"].lower() or keyword_lower in case["steps"].lower():
-                    case["source"] = f"workspace:{os.path.basename(excel_path)}"
-                    results.append(case)
+                if any(keyword.lower() in case[k].lower() for k in ("case_name", "steps")):
+                    source = path.name if path.parent.parent == root else path.relative_to(root).as_posix()
+                    results.append(dict(case, source="workspace:" + source))
                     if len(results) >= top_k:
                         return results
-
         return results
 
     def search_by_inverted_index(self, keyword: str, top_k: int = 10) -> list[dict[str, Any]]:

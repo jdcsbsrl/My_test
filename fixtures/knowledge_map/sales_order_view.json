@@ -1,0 +1,10 @@
+{
+  "source_map_id": "sales_order_attribute",
+  "source_analysis_id": "impact.sales",
+  "view_type": "impact_map",
+  "focus_nodes": [
+    "field.attribute"
+  ],
+  "show_evidence": true,
+  "title": "模拟订单字段影响"
+}

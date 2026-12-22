@@ -108,3 +108,10 @@ def test_fixed_requirement_plan_path(tmp_path):
     path.write_text(VALID_PLAN, encoding="utf8")
     assert TestPlanAuditor().audit(path, {"project_root": tmp_path}).passed
     assert not TestPlanAuditor().audit(path, {"project_root": tmp_path / "other"}).passed
+
+
+def test_cross_year_plan_path(tmp_path):
+    path = tmp_path / "workspace/需求/2026/20261230-20270112/123_销售筛选/测试计划.md"
+    path.parent.mkdir(parents=True)
+    path.write_text(VALID_PLAN, encoding="utf8")
+    assert TestPlanAuditor().audit(path, {"project_root": tmp_path}).passed

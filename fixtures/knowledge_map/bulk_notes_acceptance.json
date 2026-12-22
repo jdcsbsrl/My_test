@@ -1,0 +1,37 @@
+{
+  "map":{
+    "schema_version":"1.0","map_id":"bulk-notes-acceptance","scope":{"topic":"批量修改店铺备注"},
+    "nodes":[
+      {"id":"clear","type":"rule","name":"页面清空确认"},
+      {"id":"save","type":"process","name":"弹窗保存"},
+      {"id":"note","type":"field","name":"所选店铺备注"},
+      {"id":"api","type":"process","name":"更新接口"}
+    ],
+    "assertions":[
+      {"id":"a.clear","subject":"save","relation":"constrained_by","object":"clear","claim":"确认清空并保存后所选备注为空","conditions":{"confirmed":true,"selected":true},"status":"confirmed","evidence_ids":["e.user","e.test"]},
+      {"id":"a.note","subject":"save","relation":"uses","object":"note","claim":"保存只更新所选店铺的备注","conditions":{"selected":true},"status":"confirmed","evidence_ids":["e.test"]},
+      {"id":"a.api","subject":"api","relation":"constrained_by","object":"note","claim":"开发说明更新接口跳过空值","conditions":{"empty":true},"status":"confirmed","evidence_ids":["e.dev"]},
+      {"id":"a.binding","subject":"save","relation":"depends_on","object":"api","claim":"清空保存所用接口待核实","conditions":{"empty":true},"status":"candidate","evidence_ids":["e.dev"],"derivation":"更新接口跳过空值，需核对页面是否调用独立清空接口"}
+    ],
+    "evidence":[
+      {"id":"e.user","type":"user_confirmation","source_ref":"synthetic.bulk.user","summary":"用户确认手动删空保存应清空"},
+      {"id":"e.test","type":"test_execution","environment":"test","source_ref":"synthetic.bulk.test","summary":"历史测试核对了选中与未选中店铺"},
+      {"id":"e.uat","type":"test_execution","environment":"uat","source_ref":"synthetic.bulk.uat","summary":"仅有一家店铺，无法核对多店隔离"},
+      {"id":"e.dev","type":"implementation","source_ref":"synthetic.bulk.dev","summary":"开发说明接口跳过空值，页面调用路径待核实"}
+    ],
+    "conflicts":[],"open_questions":[{"question":"页面清空调用哪个接口","verification_action":"核对保存请求和清空接口映射"}],
+    "test_results":[
+      {"assertion_id":"a.note","environment":"test","result":"pass","evidence_id":"e.test"},
+      {"assertion_id":"a.note","environment":"uat","result":"partial","evidence_id":"e.uat"}
+    ]
+  },
+  "impact":{
+    "analysis_id":"bulk-notes-impact","source_map_id":"bulk-notes-acceptance",
+    "change":{"target":"clear","type":"clear_behavior","description":"调整页面清空行为"},
+    "impacts":[
+      {"target":"note","status":"confirmed_impact","path":["a.clear","a.note"],"reason":"确认清空后保存所选备注","conditions":{"selected":true,"confirmed":true},"evidence_ids":["e.user","e.test"]},
+      {"target":"api","status":"blocked_by_unknown","path":["a.clear","a.binding"],"reason":"页面清空的接口映射尚未核实","conditions":{"empty":true},"evidence_ids":["e.dev"],"verification_action":"检查页面清空请求及接口契约"}
+    ]
+  },
+  "view":{"source_map_id":"bulk-notes-acceptance","source_analysis_id":"bulk-notes-impact","view_type":"impact_map","focus_nodes":["clear"],"show_evidence":true}
+}

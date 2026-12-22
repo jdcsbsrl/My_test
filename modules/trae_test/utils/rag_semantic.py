@@ -109,7 +109,6 @@ class LocalVectorStore:
         self.path = Path(path)
         if not self.path.is_absolute():
             self.path = root / self.path
-        self.path.parent.mkdir(parents=True, exist_ok=True)
 
     def load(self) -> dict[str, Any]:
         if not self.path.exists():
@@ -119,6 +118,7 @@ class LocalVectorStore:
 
     def save_items(self, items: list[dict[str, Any]]) -> None:
         payload = {"version": 1, "updated_at": time.time(), "items": items}
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)
 

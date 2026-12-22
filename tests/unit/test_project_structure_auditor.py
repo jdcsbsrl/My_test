@@ -189,3 +189,35 @@ def test_editor_settings_exception_is_limited(tmp_path):
     (editor / "unexpected.txt").touch()
     auditor._check_root_directories()
     assert auditor.issues
+
+
+def test_only_iteration_directory(tmp_path):
+    (tmp_path / "workspace/需求/2026/20261230-20270112/12_样例").mkdir(parents=True)
+    a = auditor_for(tmp_path)
+    a._check_workspace_structure()
+    assert not a.warnings and not a.issues
+    (tmp_path / "workspace/需求/2026/12_重复").mkdir()
+    a._check_workspace_structure()
+    assert any(i["type"] == "duplicate_requirement" for i in a.issues)
+
+
+def test_bad_iteration_year_and_date(tmp_path):
+    for path in ("2027/20261230-20270112/12_跨年", "2026/20261202-20261216/13_错误"):
+        (tmp_path / "workspace/需求" / path).mkdir(parents=True)
+    auditor = auditor_for(tmp_path)
+    auditor._check_workspace_structure()
+    assert any(i["type"] == "invalid_requirement_directory" for i in auditor.issues)
+
+
+def test_empty_iteration_dates(tmp_path):
+    year = tmp_path / "workspace/需求/2026"
+    for label in ("20261202-20261215", "20261230-20270112"):
+        (year / label).mkdir(parents=True)
+    audit = auditor_for(tmp_path)
+    audit._check_workspace_structure()
+    assert not audit.issues and not audit.warnings
+    for label in ("20261202-20261216", "20260230-20260315", "20261203-20261216", "20270113-20270126"):
+        (year / label).mkdir()
+    audit = auditor_for(tmp_path)
+    audit._check_workspace_structure()
+    assert len([x for x in audit.issues if x["type"] == "invalid_requirement_directory"]) == 4

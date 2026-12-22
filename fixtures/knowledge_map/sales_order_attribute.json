@@ -1,0 +1,62 @@
+{
+  "schema_version": "1.0",
+  "map_id": "sales_order_attribute",
+  "scope": {
+    "topic": "模拟订单字段展示"
+  },
+  "nodes": [
+    {
+      "id": "field.attribute",
+      "type": "field",
+      "name": "商品属性"
+    },
+    {
+      "id": "page.detail",
+      "type": "page",
+      "name": "订单详情"
+    },
+    {
+      "id": "page.export",
+      "type": "page",
+      "name": "订单导出"
+    }
+  ],
+  "assertions": [
+    {
+      "id": "a.detail",
+      "subject": "page.detail",
+      "relation": "uses",
+      "object": "field.attribute",
+      "claim": "详情展示商品属性",
+      "conditions": {
+        "order_type": "销售"
+      },
+      "status": "confirmed",
+      "evidence_ids": [
+        "e.req"
+      ]
+    },
+    {
+      "id": "a.export",
+      "subject": "page.export",
+      "relation": "uses",
+      "object": "field.attribute",
+      "claim": "导出可能使用商品属性",
+      "conditions": {},
+      "status": "candidate",
+      "evidence_ids": [],
+      "derivation": "同一业务对象，需查模板映射",
+      "verification_action": "检查导出字段映射"
+    }
+  ],
+  "evidence": [
+    {
+      "id": "e.req",
+      "type": "requirement",
+      "source_ref": "模拟需求第1条",
+      "summary": "详情新增商品属性展示"
+    }
+  ],
+  "conflicts": [],
+  "open_questions": []
+}

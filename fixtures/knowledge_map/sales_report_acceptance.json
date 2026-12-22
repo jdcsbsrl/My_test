@@ -1,0 +1,35 @@
+{
+  "map": {
+    "schema_version":"1.0","map_id":"report-acceptance","scope":{"topic":"销售汇总与审批"},
+    "nodes":[
+      {"id":"approval","type":"process","name":"有效销售额审批"},
+      {"id":"seller","type":"view","name":"业务员汇总"},
+      {"id":"manager","type":"view","name":"业务经理汇总"},
+      {"id":"precision","type":"rule","name":"金额精度"}
+    ],
+    "assertions":[
+      {"id":"a.seller","subject":"seller","relation":"depends_on","object":"approval","claim":"同月同员工审批后汇总与明细同步","conditions":{"same_month":true,"same_employee":true},"status":"confirmed","evidence_ids":["e.test"]},
+      {"id":"a.manager","subject":"manager","relation":"depends_on","object":"approval","claim":"审批修复是否影响经理汇总待核实","conditions":{},"status":"candidate","evidence_ids":["e.manager"],"derivation":"经理按业务组独立计算，需比较审批前后"},
+      {"id":"a.precision","subject":"seller","relation":"constrained_by","object":"precision","claim":"使用原始数据计算并在页面保留两位","conditions":{},"status":"confirmed","evidence_ids":["e.user"]}
+    ],
+    "evidence":[
+      {"id":"e.test","type":"test_execution","environment":"test","source_ref":"synthetic.report.approval","summary":"同月同员工审批后明细与汇总一致"},
+      {"id":"e.manager","type":"test_execution","environment":"test","source_ref":"synthetic.report.manager","summary":"仅核对业务组代表样本"},
+      {"id":"e.user","type":"user_confirmation","source_ref":"synthetic.report.precision","summary":"用户确认原始数据计算和页面舍入"}
+    ],
+    "conflicts":[],"open_questions":[{"question":"经理计提是否受本次修复影响","verification_action":"核对同组审批前后经理计算"}],
+    "test_results":[
+      {"assertion_id":"a.seller","environment":"test","result":"pass","evidence_id":"e.test"},
+      {"assertion_id":"a.manager","environment":"test","result":"partial","evidence_id":"e.manager"}
+    ]
+  },
+  "impact":{
+    "analysis_id":"report-impact","source_map_id":"report-acceptance",
+    "change":{"target":"approval","type":"sync_fix","description":"修复审批后业务员汇总同步"},
+    "impacts":[
+      {"target":"seller","status":"confirmed_impact","path":["a.seller"],"reason":"同月同员工的审批后汇总与明细一致","conditions":{"same_month":true,"same_employee":true},"evidence_ids":["e.test"]},
+      {"target":"manager","status":"blocked_by_unknown","path":["a.manager"],"reason":"现有样本不能证明经理汇总受到修复影响","conditions":{},"evidence_ids":["e.manager"],"verification_action":"核对经理独立计算的审批前后结果"}
+    ]
+  },
+  "view":{"source_map_id":"report-acceptance","source_analysis_id":"report-impact","view_type":"impact_map","focus_nodes":["approval"],"show_evidence":true}
+}

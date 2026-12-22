@@ -1,0 +1,36 @@
+{
+  "analysis_id": "impact.sales",
+  "source_map_id": "sales_order_attribute",
+  "change": {
+    "target": "field.attribute",
+    "type": "display_addition",
+    "description": "详情新增展示"
+  },
+  "impacts": [
+    {
+      "target": "page.detail",
+      "status": "confirmed_impact",
+      "path": [
+        "a.detail"
+      ],
+      "reason": "模拟需求明确指定详情",
+      "conditions": {
+        "order_type": "销售"
+      },
+      "evidence_ids": [
+        "e.req"
+      ]
+    },
+    {
+      "target": "page.export",
+      "status": "blocked_by_unknown",
+      "path": [
+        "a.export"
+      ],
+      "reason": "尚未确认导出映射",
+      "conditions": {},
+      "evidence_ids": [],
+      "verification_action": "检查导出模板"
+    }
+  ]
+}

@@ -23,4 +23,29 @@ def test_offline_older_scope(tmp_path):
         tab.locator("#scope").select_option("当前与结转")
         tab.locator("#allShow").click()
         assert tab.locator("#scope").input_value() == "全部" and tab.locator("[data-row]").count() == 1
+        tab.locator("#sprint").select_option(index=1)
+        assert tab.locator("[data-row]").count() == 0
+        tab.locator("#sprint").select_option(index=3)
+        assert tab.locator("[data-row]").count() == 1
+        tab.locator("#scope").select_option("本期新增")
+        assert tab.locator("[data-row]").count() == 1
+        browser.close()
+
+
+def test_release_and_carry(tmp_path):
+    from tools import requirement_space as space
+    from datetime import timedelta
+
+    root = tmp_path / "workspace"
+    folder = space.locate(root, "12", "模拟", target=space.today() - timedelta(days=14))
+    for stage in ("已发布", "待确认"):
+        space.append_event(space.records(folder) / "stages.jsonl", dict(时间=str(space.today()), 内容="## " + stage))
+    page = test_portfolio.publish_portfolio(root)
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        tab = browser.new_page(offline=True)
+        tab.goto(page.as_uri())
+        for scope in ("本期发布", "结转", "待我处理"):
+            tab.locator("#scope").select_option(scope)
+            assert tab.locator('[data-row="12"]').count() == 1
         browser.close()

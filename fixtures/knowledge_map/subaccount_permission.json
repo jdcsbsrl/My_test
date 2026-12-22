@@ -1,0 +1,53 @@
+{
+  "schema_version": "1.0",
+  "map_id": "subaccount_permission",
+  "scope": {
+    "topic": "模拟权限决策"
+  },
+  "nodes": [
+    {
+      "id": "action.edit",
+      "type": "action",
+      "name": "修改"
+    },
+    {
+      "id": "rule.permission",
+      "type": "rule",
+      "name": "权限约束"
+    }
+  ],
+  "assertions": [
+    {
+      "id": "a.permission",
+      "subject": "action.edit",
+      "relation": "constrained_by",
+      "object": "rule.permission",
+      "claim": "无权限时禁止修改",
+      "conditions": {
+        "permission": false
+      },
+      "status": "confirmed",
+      "evidence_ids": [
+        "e.rule"
+      ]
+    }
+  ],
+  "evidence": [
+    {
+      "id": "e.rule",
+      "type": "user_confirmation",
+      "source_ref": "模拟用户确认",
+      "summary": "无权限时禁止修改"
+    }
+  ],
+  "conflicts": [],
+  "open_questions": [],
+  "test_results": [
+    {
+      "assertion_id": "a.permission",
+      "environment": "uat",
+      "result": "not_run",
+      "evidence_id": null
+    }
+  ]
+}

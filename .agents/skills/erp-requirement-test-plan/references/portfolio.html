@@ -20,7 +20,7 @@ dialog{width:min(600px,94%);color:inherit}dialog::backdrop{background:#082e36aa}
 <header><div class="flex spread"><div><h1>我的测试工作台</h1><p>ERP　/　需求、回归与个人记录</p></div>
 <div class="flex"><button id="load">导入记录</button><input type="file" id="file" hidden accept=".json"><button id="backup">导出备份</button><button id="new">＋ 追加记录</button></div></div></header>
 <main><div class="flex spread"><h2 id="period"></h2>
-<select id="scope" aria-label="需求范围"><option>当前与结转</option><option>需核实</option><option>优先测试</option><option>等待</option><option>结转</option><option>进度待核</option><option>历史</option><option>暂停</option><option>全部</option></select></div>
+<select id="sprint" aria-label="迭代归属"></select><select id="scope" aria-label="需求范围"><option>当前与结转</option><option>本期新增</option><option>本期发布</option><option>待我处理</option><option>知识待办（全部迭代）</option><option>需核实</option><option>优先测试</option><option>等待</option><option>结转</option><option>进度待核</option><option>历史</option><option>暂停</option><option>全部</option></select></div>
 <p id="rollover" class="muted"></p>
 <div id="older" class="warn" hidden><span id="olderCount"></span> <button id="olderShow">查看进度待核</button> <button id="allShow">查看全部</button></div><div id="stats"></div>
 <div class="flex spread"><nav class="flex" id="tabs"></nav><span class="muted">本地快照 · 不同步 TAPD · 请定期导出</span></div>
@@ -133,8 +133,16 @@ function detail(r){
   const log=forRow(r), tasks=log.filter(open), result=book.results[r.id];
   let out='<small>需求 '+esc(r.id)+'　·　最近归档 '+esc(r.date)+'</small><h2>'+esc(r.title)+'</h2><p class="tag">'+esc(phase(r))+'</p>';
   out+='<div class="flex">'+Object.entries(r.links).map(([k,v])=>'<a target="_blank" rel="noopener" href="'+esc(v)+'">'+esc(k)+' ↗</a>').join('')+'</div>';
-  out+='<p class="muted">建档迭代起点 '+esc(r.origin)+' · '+esc(r.group)+(r.carry?' · 跨期保留':'')+'</p>';
+  out+='<p class="muted">归档期 '+esc(r.origin||'待核实')+' · 排期 '+esc(r.target||'待核实')+' · 发布期 '+esc((r.releases||[]).join('、')||(r.undated?'日期待核实':'未确认'))+' · '+esc(r.group)+(r.carry?' · 跨期保留':'')+'</p>';
   if(r.warning)out+='<div class="warn">'+esc(r.warning)+'</div>';
+  const k=r.knowledge||{};
+  out+='<h3>知识沉淀 · '+esc(k.状态||'待确认')+'</h3>';
+  if((k.取消后需核实||[]).length)out+='<p class="warn">取消后需核实已入库候选 '+esc(k.取消后需核实.join('、'))+'</p>';
+  if(k.问题)out+='<p>'+esc(k.问题)+'</p>';
+  if((k.待办动作||[]).length)out+='<p>知识待办 '+esc(k.待办动作.join('、'))+'</p>';
+  for(const c of k.候选||[])out+='<details><summary>'+esc([c.candidate_id,c.revision,c.display_status].join(' · '))+'</summary><p>'+esc(c.claim)+'</p></details>';
+  for(const c of k.比对记录||[])out+='<p>'+esc([c.candidate_id,c.revision,c.状态,c.stale?'需重新比对':'已登记'].join(' · '))+'</p>';
+  out+='<small>按需求编号恢复档案后核对知识候选。知识待办独立于测试状态。</small>';
   out+=cumulative(r);
   out+='<h3>当前待办</h3>'+items(tasks);
   const attention=alerts().filter(a=>a.id===r.id);
@@ -174,7 +182,14 @@ function reports(){
       return '<h3>'+n+'</h3><textarea rows="5" readonly style="width:100%">'+esc(lines.join('\n')||'暂无记录')+'</textarea>';
     }).join('')+items(hours);
 }
-$('scope').onchange=()=>{$('search').value='';render()};
+const anchor=rows[0]?.iteration?.slice(0,10);
+const offset=(date,n)=>new Date(Date.parse(date)+86400000*n).toISOString().slice(0,10);
+const range=d=>d+' 至 '+offset(d,13);
+const choices=anchor?[...new Set([anchor,offset(anchor,14),...rows.flatMap(r=>r.periods||[r.origin])])].sort().reverse():[];
+$('sprint').add(new Option('全部迭代',''));
+for(const d of choices)$('sprint').add(new Option((d===anchor?'本期 ':d===offset(anchor,14)?'下期 ':'')+range(d),d));
+$('sprint').onchange=()=>{$('search').value='';$('scope').value='全部';tab=pages[0];render()};
+$('scope').onchange=()=>{$('search').value='';tab=pages[0];render()};
 function render(){
   const q=$('search').value.toLowerCase().trim();
   const all=current();
@@ -182,21 +197,32 @@ function render(){
   $('stats').innerHTML=metrics.map(([k,n])=>'<button data-stat="'+k+'">'+k+'<b>'+n+'</b></button>').join('');
   $('tabs').innerHTML=pages.map(p=>'<button data-tab="'+p+'" class="'+(p===tab?'on':'')+'">'+p+'</button>').join('');
   const match=x=>JSON.stringify(x).toLowerCase().includes(q);
-  $('period').textContent='本期　'+(rows[0]?.iteration||'暂无需求');
+  const picked=$('sprint').value, key=picked||anchor;
+  const pool=picked?rows.filter(r=>(r.periods||[r.origin]).includes(picked)):rows;
+  const todo=r=>r.review||forRow(r).some(e=>open(e)&&e.kind==='需求评审');
+  const knowledgeTodo=r=>(r.knowledge?.待办动作||[]).length>0||['待确认','待更新','待整理','历史待补漏','已整理','待审核','已审核待入库','写入前失败','已发起写入','结果未知','待核验'].includes(r.knowledge?.状态)||
+    !!r.knowledge?.取消后需核实?.length;
+  $('period').textContent=key?(picked?'所选迭代　':'本期　')+range(key):'暂无需求';
   const groups=['需核实','优先测试','等待','进度待核','历史','暂停'];
-  $('rollover').textContent=groups.map(g=>g+' '+rows.filter(r=>r.group===g).length).join('　')+
-    '　结转 '+rows.filter(r=>r.carry).length+' · 搜索包含历史';
+  const incoming=r=>r.origin===key, finished=r=>(r.releases||[]).includes(key);
+  const active=r=>!['历史','暂停'].includes(r.group)&&(r.target||r.origin)<=key&&(r.group!=='进度待核'||(r.target||r.origin)===key);
+  const carried=r=>r.carry&&key===anchor;
+  const unknown=rows.filter(r=>r.unassigned);
+  const periodRows=pool.filter(r=>(r.periods||[r.origin]).includes(key));
+  $('rollover').textContent='新增 '+pool.filter(incoming).length+'　发布 '+pool.filter(finished).length+
+    (key===anchor?'　结转 '+pool.filter(carried).length:'')+'　'+groups.map(g=>g+' '+periodRows.filter(r=>r.group===g).length).join('　')+'　待我处理 '+periodRows.filter(todo).length+'　全局归属待核实 '+unknown.length+' · 阶段显示最新状态，搜索跨全部迭代';
+  $('rollover').textContent+=' · 往期知识待办 '+rows.filter(r=>knowledgeTodo(r)&&r.origin&&r.origin<anchor).length;
   const scope=$('scope').value;
-  const hiddenCount=rows.filter(r=>r.group==='进度待核'&&r.origin!==r.iteration.slice(0,10)).length;
+  const hiddenCount=pool.filter(r=>r.group==='进度待核'&&(r.target||r.origin)<key).length;
   $('older').hidden=!!q||scope!=='当前与结转'||!hiddenCount;
   $('olderCount').textContent='另有 '+hiddenCount+' 个往期需求尚未确认进度，资料已保留。';
   $('olderShow').onclick=()=>{$('scope').value='进度待核';render()};
-  $('allShow').onclick=()=>{$('scope').value='全部';render()};
-  const shown=rows.filter(r=>q?match([r.id,r.title,r.ledger,forRow(r),book.results[r.id]]):
-    scope==='全部'||(scope==='当前与结转'?(!['历史','暂停'].includes(r.group)&&(r.group!=='进度待核'||r.origin===r.iteration.slice(0,10))):
-    scope==='结转'?r.carry:r.group===scope));
+  $('allShow').onclick=()=>{$('sprint').value='';$('scope').value='全部';render()};
+  const filters={'当前与结转':active,'本期新增':incoming,'本期发布':finished,'需核实':r=>r.review,'待我处理':todo,'知识待办（全部迭代）':knowledgeTodo,'结转':carried,'全部':()=>true};
+  const shown=q?rows.filter(r=>match([r.id,r.title,r.ledger,forRow(r),book.results[r.id]])):
+    (scope==='知识待办（全部迭代）'?rows:['待我处理','需核实'].includes(scope)&&picked?pool.concat(unknown):pool).filter(r=>filters[scope]?filters[scope](r):r.group===scope);
   if(shown.length&&!shown.some(r=>r.id===selected))selected=shown[0].id;
-  $('list').innerHTML=shown.map(r=>'<button data-row="'+r.id+'" class="'+(selected===r.id?'selected':'')+'"><small>'+esc(r.id+' · '+r.group+(r.carry?' · 结转':'')+' · '+phase(r))+'</small><br>'+esc(r.title)+'</button>').join('')||'没有匹配的需求';
+  $('list').innerHTML=shown.map(r=>'<button data-row="'+r.id+'" class="'+(selected===r.id?'selected':'')+'"><small>'+esc(r.id+' · '+r.group+(r.carry?' · 结转':'')+' · '+phase(r)+' · 知识 '+(r.knowledge?.状态||'待确认'))+'</small><br>'+esc(r.title)+'</button>').join('')||'没有匹配的需求';
   $('new').disabled=!shown.length;
   const r=shown.find(x=>x.id===selected);
   if(tab===pages[0])$('detail').innerHTML=r?detail(r):'请调整搜索条件';

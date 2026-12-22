@@ -1,6 +1,6 @@
 # 项目结构说明
 
-> 版本：v2.2 · 2026-12-10
+> 版本：v2.3 · 2026-12-15
 >
 > 目录归属、文件生命周期、Git、清理和审核规则以
 > [PROJECT_ARTIFACT_PLACEMENT.md](PROJECT_ARTIFACT_PLACEMENT.md) 为准；本文只描述当前代码结构，不与行为规范重复定义规则。
@@ -49,7 +49,7 @@ modules/trae_test/
     ├── template_builder.py          # 测试用例模板维护
     ├── test_case_generator.py       # 15 字段测试用例生成
     ├── test_case_strategy.py        # 评分、优化和重生策略
-    └── workspace_manager.py         # workspace/YYYYMMDD/路径管理
+    └── workspace_manager.py         # 编号需求迭代路径与旧日期目录兼容
 ```
 
 ## 三、auto_test 模块

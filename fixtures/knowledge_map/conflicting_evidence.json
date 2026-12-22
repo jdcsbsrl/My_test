@@ -1,0 +1,78 @@
+{
+  "schema_version": "1.0",
+  "map_id": "conflicting_evidence",
+  "scope": {
+    "topic": "模拟新旧规则差异"
+  },
+  "nodes": [
+    {
+      "id": "action.edit",
+      "type": "action",
+      "name": "修改备注"
+    },
+    {
+      "id": "rule.old",
+      "type": "rule",
+      "name": "旧规则"
+    },
+    {
+      "id": "rule.new",
+      "type": "rule",
+      "name": "新规则"
+    }
+  ],
+  "assertions": [
+    {
+      "id": "a.old",
+      "subject": "action.edit",
+      "relation": "constrained_by",
+      "object": "rule.old",
+      "claim": "旧规则允许修改",
+      "conditions": {
+        "state": "已审核"
+      },
+      "status": "conflicting",
+      "evidence_ids": [
+        "e.old"
+      ]
+    },
+    {
+      "id": "a.new",
+      "subject": "action.edit",
+      "relation": "constrained_by",
+      "object": "rule.new",
+      "claim": "新需求禁止修改",
+      "conditions": {
+        "state": "已审核"
+      },
+      "status": "conflicting",
+      "evidence_ids": [
+        "e.new"
+      ]
+    }
+  ],
+  "evidence": [
+    {
+      "id": "e.old",
+      "type": "knowledge_base",
+      "source_ref": "模拟旧规则",
+      "summary": "旧规则允许修改"
+    },
+    {
+      "id": "e.new",
+      "type": "requirement",
+      "source_ref": "模拟新需求",
+      "summary": "新需求禁止修改"
+    }
+  ],
+  "conflicts": [
+    {
+      "assertion_ids": [
+        "a.old",
+        "a.new"
+      ],
+      "reason": "需核实生效时间与适用范围"
+    }
+  ],
+  "open_questions": []
+}

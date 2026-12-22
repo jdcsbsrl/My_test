@@ -247,6 +247,17 @@ def test_registered_run_does_not_treat_all_skipped_xml_as_pass(tmp_path, monkeyp
         from pathlib import Path
 
         destination = Path(next(arg.split("=", 1)[1] for arg in command if arg.startswith("--junitxml=")))
+        import json
+
+        run_id = kwargs["env"]["TEST_RUN_ID"]
+        root = tmp_path / "runs" / run_id / "master"
+        root.mkdir(parents=True)
+        validation = dict.fromkeys(
+            ("expected_environment", "pytest_environment", "process_environment", "config_profile"), "test"
+        )
+        (root / "environment-validation.json").write_text(json.dumps(dict(validation, status="VERIFIED")))
+        (root / "test-run.json").write_text(json.dumps(dict(run_id=run_id, environment="test")))
+        (root / "test-summary.json").write_text(json.dumps(dict(run_id=run_id)))
         destination.write_text(
             '<testsuites><testsuite><testcase name="x"><skipped/></testcase></testsuite></testsuites>'
         )
@@ -281,6 +292,8 @@ def test_harness_core_skip_changes_success_exit_code(tmp_path, monkeypatch):
     state = {
         "results": [{"nodeid": "core-test", "outcome": "skipped", "critical": True}],
         "attempts": {},
+        "scenario_attempts": {},
+        "scenario_results": [],
         "metrics": None,
     }
     monkeypatch.setattr(plugin, "_state", lambda config: state)
@@ -299,6 +312,8 @@ def test_harness_optional_all_skip_keeps_success_exit_code(tmp_path, monkeypatch
     state = {
         "results": [{"nodeid": "optional-test", "outcome": "skipped", "critical": False}],
         "attempts": {},
+        "scenario_attempts": {},
+        "scenario_results": [],
         "metrics": None,
     }
     monkeypatch.setattr(plugin, "_state", lambda config: state)

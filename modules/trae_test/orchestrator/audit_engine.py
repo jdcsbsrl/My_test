@@ -320,6 +320,16 @@ class AuditEngine:
         """
         import re
 
+        from pathlib import Path
+        from tools.requirement_space import excel_layout
+
+        path = Path(file_path.replace("\\", "/"))
+        for parent in path.parents:
+            if parent.name == "workspace" and excel_layout(path.relative_to(parent).parts):
+                if path.resolve() != path.absolute():
+                    result.add_error("FILE_PATH_INVALID", "需求用例路径含链接或越界", file_path)
+                return
+
         # 提取目录和文件名
         dir_path = os.path.dirname(file_path)
         file_name = os.path.basename(file_path)

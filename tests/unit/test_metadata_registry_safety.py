@@ -1,4 +1,5 @@
 import json
+import pytest
 
 from modules.trae_test.utils.metadata_manager import MetadataManager
 
@@ -39,3 +40,34 @@ def test_scan_allows_explicit_shrink(tmp_path):
     result = manager.scan_and_register_all(str(original), allow_shrink=True)
     assert result["success"] is True
     assert len(manager.load_registry()["files"]) == 1
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "{",
+        '{"files":{},"tags":{"x":7}}',
+        '{"files":{},"tags":{"x":["gone"]}}',
+        '{"files":{"a":{"tags":"x"}}}',
+        '{"files":{"a":{"title":[]}}}',
+    ],
+)
+def test_registry_diagnostic_does_not_mask_corruption(tmp_path, monkeypatch, bad):
+    from modules.trae_test.utils.metadata_repository import MetadataRepository
+    from modules.trae_test.utils.knowledge_retriever import KnowledgeRetriever
+    from modules.trae_test.utils.path_utils import PathManager
+
+    monkeypatch.setattr(PathManager, "_kb_base_dir", str(tmp_path))
+    file = tmp_path / "metadata/file_registry.json"
+    file.parent.mkdir()
+    file.write_text(bad, encoding="utf8")
+    repo = MetadataRepository(str(tmp_path))
+    with pytest.raises(ValueError):
+        repo.load_registry()
+    assert repo.load_registry(strict=False) == {"files": {}, "tags": {}}
+    with pytest.raises(ValueError):
+        repo.get_registry()
+    for read_only in (True, False):
+        with pytest.raises(ValueError):
+            KnowledgeRetriever(read_only=read_only)
+    assert file.read_text(encoding="utf8") == bad

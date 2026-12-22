@@ -15,6 +15,16 @@ def _read_agents_md() -> str:
     return AGENTS_MD.read_text(encoding="utf-8")
 
 
+def test_requirement_knowledge_lifecycle_is_required():
+    agents = _read_agents_md()
+    skill = (PROJECT_ROOT / ".agents/skills/erp-requirement-test-plan/SKILL.md").read_text(encoding="utf8")
+    for term in ("TEST", "脱敏摘要", "知识异常", "无变化不写"):
+        assert term in agents or term == "知识异常" and "知识失败" in agents
+    for text in (agents, skill):
+        assert "tools/requirement_knowledge.py" in text
+        assert "待确认" in text
+
+
 def test_automation_delivery_rules_are_required():
     agents = _read_agents_md()
     workflow = (PROJECT_ROOT / "docs/AUTO_TEST_WORKFLOW.md").read_text(encoding="utf-8")
@@ -226,5 +236,11 @@ def test_cumulative_lookup_is_required():
 
 def test_requirement_folders_and_iterations():
     text = AGENTS_MD.read_text(encoding="utf8")
-    for term in ("workspace/需求/", "仅在用户明确要求生成时", "2026-12-02", "每 14 天"):
+    for term in (
+        "workspace/需求/迭代起始年/YYYYMMDD-YYYYMMDD/",
+        "主动业务推导",
+        "仅在用户明确要求生成时",
+        "2026-12-02",
+        "每 14 天",
+    ):
         assert term in text

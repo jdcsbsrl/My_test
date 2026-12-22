@@ -2,6 +2,7 @@
 """知识库管理CLI工具 - 支持批量操作、分割、索引、验证和迁移"""
 
 import argparse
+from functools import cached_property
 import hashlib
 import json
 import logging
@@ -43,12 +44,34 @@ class KnowledgeBaseManager:
 
     LIFECYCLE_STATUSES = frozenset({"draft", "active", "deprecated", "superseded"})
 
-    def __init__(self):
-        """初始化管理器"""
-        self.monitor = KnowledgeBaseMonitor()
-        self.splitter = JSONFileSplitter()
-        self.index_builder = IndexBuilderV3()
-        self.retriever = KnowledgeRetriever()
+    @cached_property
+    def monitor(self):
+        return KnowledgeBaseMonitor()
+
+    @cached_property
+    def splitter(self):
+        return JSONFileSplitter()
+
+    @cached_property
+    def index_builder(self):
+        return IndexBuilderV3()
+
+    @staticmethod
+    def _registry_error(*, allow_missing=False) -> str:
+        """写入前检查磁盘状态，常规处理没有隐式修复权限。"""
+        try:
+            KnowledgeRetriever.validate_registry()
+        except (OSError, ValueError) as exc:
+            if allow_missing and isinstance(exc, FileNotFoundError):
+                return ""
+            reason = "缺失" if isinstance(exc, FileNotFoundError) else "无法读取或结构损坏"
+            return f"知识库注册表{reason}（{type(exc).__name__}）。请先核对路径及权限，修复或重建需单独授权。"
+        return ""
+
+    @cached_property
+    def retriever(self):
+        """索引维护入口可在注册表尚未建立时启动，查询时才加载只读检索器。"""
+        return KnowledgeRetriever()
 
     def list_files(self) -> Dict:
         """列出所有知识库文件
@@ -113,6 +136,8 @@ class KnowledgeBaseManager:
         Returns:
             分割结果
         """
+        if error := self._registry_error():
+            return {"success": False, "error": error, "component": "registry", "file_path": file_path}
         if force:
             original_threshold = self.splitter.size_threshold
             try:
@@ -132,6 +157,8 @@ class KnowledgeBaseManager:
         Returns:
             索引结果
         """
+        if error := self._registry_error():
+            return {"success": False, "error": error, "component": "registry", "file_path": file_path}
         result = self.index_builder.build_index(file_path)
         if result["success"] and result["index_data"]:
             index_path = self.index_builder.save_index(result["index_data"])
@@ -340,6 +367,8 @@ class KnowledgeBaseManager:
                     "error": "rule contract validation failed",
                 }
 
+        if error := self._registry_error():
+            return {"success": False, "file_path": file_path, "error": error, "component": "registry"}
         result = self.monitor.process_file_complete(file_path)
         if strict_rules:
             result["rule_contract"] = contract
@@ -363,6 +392,8 @@ class KnowledgeBaseManager:
     def sync_vector_file(self, file_path: str) -> Dict:
         """将指定知识文件的 chunks 同步到本地语义向量索引。"""
         file_title = os.path.splitext(os.path.basename(file_path))[0]
+        if error := self._registry_error():
+            return {"success": False, "file_title": file_title, "indexed": 0, "error": error, "component": "registry"}
         try:
             self.retriever.refresh_registry()
             chunks = self.retriever.get_all_chunks(file_title)
@@ -833,6 +864,9 @@ class KnowledgeBaseManager:
             if source_ext not in {".json", ".md"}:
                 result["error"] = f"不支持的知识库文件类型: {source_ext or '(无扩展名)'}"
                 return result
+            if error := self._registry_error(allow_missing=True):
+                result.update(error=error, component="registry")
+                return result
             target_path = self._resolve_migration_target(target_title, source_ext)
             target_filename = os.path.basename(target_path)
             # New structured knowledge must be queryable by stable rule id and
@@ -1001,6 +1035,15 @@ class KnowledgeBaseManager:
         保留监控器的发现策略，并复用 ``process_file`` 的处理契约；二级索引和
         检索器缓存会在批量处理结束后统一刷新。
         """
+        if error := self._registry_error():
+            return {
+                "success": False,
+                "processed": [],
+                "failed": [],
+                "skipped": [],
+                "error": error,
+                "errors": [{"component": "registry", "error": error}],
+            }
         scan_result = self.monitor.scan_all_files()
         result = {
             "success": not scan_result.get("errors"),
@@ -1276,6 +1319,9 @@ def print_list_files(result: Dict):
 
 
 def print_split_result(result: Dict):
+    if result.get("component") == "registry":
+        print(result["error"])
+        return
     """打印分割结果"""
     print("=" * 80)
     print("文件分割结果")
@@ -1295,6 +1341,9 @@ def print_split_result(result: Dict):
 
 
 def print_index_result(result: Dict):
+    if result.get("component") == "registry":
+        print(result["error"])
+        return
     """打印索引结果"""
     print("=" * 80)
     print("索引构建结果")
@@ -1646,6 +1695,8 @@ def main():
         print_index_result(result)
     elif args.command == "process":
         result = manager.process_file(args.file, sync_vector=args.sync_vector, strict_rules=args.strict_rules)
+        if result.get("error"):
+            print(result["error"])
         if result.get("split"):
             print_split_result(result["split"])
         if result.get("index"):

@@ -7,30 +7,58 @@ from typing import Any
 from .path_utils import PathManager
 
 
+def validate_registry_data(data):
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("files"), dict)
+        or not all(isinstance(x, dict) for x in data["files"].values())
+        or not isinstance(data.get("tags", {}), dict)
+    ):
+        raise ValueError("知识库注册表结构无效")
+
+    def names(items):
+        return isinstance(items, list) and all(isinstance(x, str) and x.strip() for x in items)
+
+    for key, record in data["files"].items():
+        if not isinstance(key, str) or not key.strip() or not names(record.get("tags", [])):
+            raise ValueError("注册表文件编号或标签结构无效")
+        for field in ("title", "file_id", "original_path", "chunks_path"):
+            if field in record and not isinstance(record[field], str):
+                raise ValueError("注册表文件字段类型无效")
+        for field in ("chunk_count", "total_size"):
+            if field in record and (type(record[field]) is not int or record[field] < 0):
+                raise ValueError("注册表计数字段无效")
+    for tag, refs in data.get("tags", {}).items():
+        if not tag.strip() or not names(refs) or any(ref not in data["files"] for ref in refs):
+            raise ValueError("注册表反向标签引用无效")
+
+
 class MetadataRepository:
     """元数据仓储 - 提供文件注册表管理和标签搜索功能"""
 
     def __init__(self, kb_base_dir: str = None):
         self.kb_base_dir = kb_base_dir or PathManager.get_kb_base_dir()
-        self.metadata_dir = PathManager.get_metadata_dir()
+        self.metadata_dir = os.path.join(self.kb_base_dir, "metadata")
         self.registry_path = os.path.join(self.metadata_dir, "file_registry.json")
 
         self._registry = None
         self._rule_file_index = []
         self._rules_loaded = False
 
-    def load_registry(self):
-        """加载文件注册表 metadata/file_registry.json"""
-        if os.path.exists(self.registry_path):
-            try:
-                with open(self.registry_path, encoding="utf-8") as f:
-                    self._registry = json.load(f)
-            except Exception as e:
-                print(f"[MetadataRepository] 加载文件注册表失败: {e}")
-                self._registry = {"files": {}, "tags": {}}
-        else:
-            print(f"[MetadataRepository] 文件注册表不存在: {self.registry_path}")
-            self._registry = {"files": {}, "tags": {}}
+    def load_registry(self, *, strict=True):
+        """默认严格读取。诊断模式的空结果不进入可复用缓存。"""
+        self._registry = None
+        try:
+            with open(self.registry_path, encoding="utf-8-sig") as stream:
+                data = json.load(stream)
+            validate_registry_data(data)
+        except (ValueError, OSError):
+            if strict:
+                raise
+            return {"files": {}, "tags": {}}
+        if not strict:
+            return data
+        self._registry = data
 
     def get_registry(self) -> dict[str, Any] | None:
         """获取注册表数据"""

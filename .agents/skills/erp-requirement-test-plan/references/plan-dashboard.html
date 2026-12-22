@@ -216,6 +216,7 @@
 
 <main>
   <section id="archiveView" class="panel" hidden></section>
+  <section id="knowledgeView" class="panel" hidden></section>
   <section class="hero" id="hero"></section>
   <section class="panel brief-grid" id="brief"></section>
   <section class="panel" id="lifecycle">
@@ -806,6 +807,29 @@ var PLAN = __PLAN_DATA__;
     setTimeout(function () { URL.revokeObjectURL(link.href); }, 1000);
   };
   renderHero();
+  if (PLAN.knowledge) {
+    const k=PLAN.knowledge, box=$('#knowledgeView');
+    box.hidden=false;
+    let html='<h2>知识沉淀 · '+esc(k.状态||'待确认')+'</h2>';
+    for (const gap of k.缺口||[]) html+='<p>'+esc(gap)+'</p>';
+    if(k.问题) html+='<p>'+esc(k.问题)+'</p>';
+    if((k.待办动作||[]).length) html+='<p>知识待办 '+esc(k.待办动作.join('、'))+'</p>';
+    for(const c of k.比对记录||[]) html+='<p>'+esc([c.candidate_id,c.revision,c.状态,c.stale?'需重新比对':'已登记'].join(' · '))+'</p>';
+    if((k.草稿线索||[]).length) {
+      html+='<details><summary>待核对的草稿线索</summary>';
+      for(const d of k.草稿线索) html+='<p>'+esc([d.环境,d.场景,d.结果,d.时间].join(' · '))+'</p>';
+      html+='</details>';
+    }
+    for(const c of k.候选||[]) {
+      html+='<details><summary>'+esc([c.candidate_id,c.revision,c.kind,c.display_status].join(' · '))+'</summary>';
+      html+='<p>'+esc(c.claim)+'</p><p>'+esc((c.conditions||[]).join('、'))+'</p>';
+      for(const e of c.evidence||[]) html+='<p>'+esc([e.env,e.batch,e.scenario,e.result,e.source].filter(Boolean).join(' · '))+'</p>';
+      for(const m of c.matches||[]) html+='<p>'+esc([m.file,m.rule_id,m.lifecycle,m.basis,m.difference].join(' · '))+'</p>';
+      html+='<p>'+esc([c.action,c.risk,c.reason].filter(Boolean).join(' · '))+'</p></details>';
+    }
+    html+='<small>离线快照。恢复档案后核对候选并记录审核决定。</small>';
+    box.innerHTML=html;
+  }
   if (PLAN.ledger) {
     const a=PLAN.ledger, box=$('#archiveView');
     box.hidden=false;
@@ -819,6 +843,7 @@ var PLAN = __PLAN_DATA__;
         content+='</details>';
       }
       content+='<details><summary>缺陷追踪 · 未关闭 '+a.未关闭+'</summary>';
+      for(const b of a.未解决失败||[])if(b.状态==='待关联')content+='<p>'+esc([b.环境,b.场景,'失败待关联',b.原始失败?.轮次,b.原始失败?.摘要,'最近执行 '+b.最近执行结果].filter(Boolean).join(' · '))+'</p>';
       for(const b of a.缺陷)content+='<p>'+esc([b.场景,b.缺陷,b.状态,b.摘要].join(' · '))+'</p>';
       content+='</details><details><summary>测试历史 · '+a.历史.length+' 批</summary>';
       for(const x of a.历史)content+='<p>'+esc([x.时间,x.环境,x.轮次].join(' · '))+'</p>';

@@ -5,7 +5,8 @@ from modules.trae_test.utils.path_utils import PathManager
 
 class TestPathUtils:
 
-    def test_get_kb_base_dir(self):
+    def test_get_kb_base_dir(self, monkeypatch):
+        monkeypatch.setattr(PathManager, "_kb_base_dir", None)
         base_dir = PathManager.get_kb_base_dir()
         assert isinstance(base_dir, str)
         assert "assets" in base_dir or "knowledge_base" in base_dir

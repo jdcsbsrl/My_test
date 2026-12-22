@@ -1,0 +1,64 @@
+{
+  "schema_version": "1.0",
+  "map_id": "purchase_replenishment",
+  "scope": {
+    "topic": "模拟采购数量链路"
+  },
+  "nodes": [
+    {
+      "id": "data.base",
+      "type": "data",
+      "name": "基础数量"
+    },
+    {
+      "id": "view.quantity",
+      "type": "view",
+      "name": "数量视图"
+    },
+    {
+      "id": "api.result",
+      "type": "api",
+      "name": "接口结果"
+    }
+  ],
+  "assertions": [
+    {
+      "id": "a.view",
+      "subject": "view.quantity",
+      "relation": "derives_from",
+      "object": "data.base",
+      "claim": "数量视图从基础数量汇总",
+      "conditions": {
+        "grain": "商品+仓库"
+      },
+      "status": "confirmed",
+      "evidence_ids": [
+        "e.design"
+      ]
+    },
+    {
+      "id": "a.api",
+      "subject": "api.result",
+      "relation": "uses",
+      "object": "view.quantity",
+      "claim": "接口使用数量视图",
+      "conditions": {
+        "grain": "商品+仓库"
+      },
+      "status": "confirmed",
+      "evidence_ids": [
+        "e.design"
+      ]
+    }
+  ],
+  "evidence": [
+    {
+      "id": "e.design",
+      "type": "implementation",
+      "source_ref": "模拟实现说明",
+      "summary": "模拟链路以商品和仓库为粒度"
+    }
+  ],
+  "conflicts": [],
+  "open_questions": []
+}

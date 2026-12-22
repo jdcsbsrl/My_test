@@ -1,0 +1,39 @@
+{
+  "map": {
+    "schema_version": "1.0", "map_id": "mapping-acceptance",
+    "scope": {"topic": "分级轨迹映射"},
+    "nodes": [
+      {"id":"rule","type":"rule","name":"已发布映射规则"},
+      {"id":"query","type":"process","name":"轨迹查询"},
+      {"id":"order","type":"page","name":"订单轨迹弹窗"},
+      {"id":"tracking","type":"page","name":"物流轨迹弹窗"},
+      {"id":"pending","type":"page","name":"未匹配列表"}
+    ],
+    "assertions": [
+      {"id":"a.query","subject":"query","relation":"uses","object":"rule","claim":"查询使用当前已发布规则","conditions":{"published":true},"status":"confirmed","evidence_ids":["e.rule"]},
+      {"id":"a.order","subject":"order","relation":"uses","object":"query","claim":"订单弹窗展示查询结果","conditions":{"dot":true},"status":"confirmed","evidence_ids":["e.pages"]},
+      {"id":"a.tracking","subject":"tracking","relation":"uses","object":"query","claim":"物流弹窗展示查询结果","conditions":{"dot":true},"status":"confirmed","evidence_ids":["e.pages"]},
+      {"id":"a.pending","subject":"pending","relation":"related_to","object":"query","claim":"未匹配轨迹可在列表展示","conditions":{},"status":"confirmed","evidence_ids":["e.user"]}
+    ],
+    "evidence": [
+      {"id":"e.rule","type":"requirement","source_ref":"synthetic.mapping.rule","summary":"查询采用已发布规则"},
+      {"id":"e.pages","type":"test_execution","environment":"uat","source_ref":"synthetic.mapping.uat","summary":"两个弹窗切换展示已验证"},
+      {"id":"e.user","type":"user_confirmation","source_ref":"synthetic.mapping.confirmation","summary":"用户确认列表行为，环境未知"}
+    ],
+    "conflicts": [], "open_questions": [],
+    "test_results": [
+      {"assertion_id":"a.order","environment":"uat","result":"pass","evidence_id":"e.pages"},
+      {"assertion_id":"a.tracking","environment":"uat","result":"pass","evidence_id":"e.pages"}
+    ]
+  },
+  "impact": {
+    "analysis_id":"mapping-impact","source_map_id":"mapping-acceptance",
+    "change":{"target":"rule","type":"mapping_change","description":"调整发布规则"},
+    "impacts":[
+      {"target":"order","status":"confirmed_impact","path":["a.query","a.order"],"reason":"已核对订单弹窗使用查询结果","conditions":{"dot":true,"published":true},"evidence_ids":["e.rule","e.pages"]},
+      {"target":"tracking","status":"confirmed_impact","path":["a.query","a.tracking"],"reason":"已核对物流弹窗使用查询结果","conditions":{"dot":true,"published":true},"evidence_ids":["e.rule","e.pages"]},
+      {"target":"pending","status":"unknown","path":[],"reason":"列表相关性不足以证明本次变更影响","conditions":{},"evidence_ids":["e.user"],"verification_action":"核对未匹配列表的生成和过滤机制"}
+    ]
+  },
+  "view":{"source_map_id":"mapping-acceptance","source_analysis_id":"mapping-impact","view_type":"impact_map","focus_nodes":["rule"],"show_evidence":true}
+}

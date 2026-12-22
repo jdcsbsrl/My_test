@@ -117,3 +117,68 @@ def test_large_staged_document_change_prompts_date_review(monkeypatch, tmp_path)
     checker.check_index()
     assert checker.exit_code() == 1
     assert len(checker.warnings) == 1 and "updated" in checker.warnings[0]["message"]
+
+
+def test_registry_recovery_contract():
+    workflow = _read("KNOWLEDGE_BASE_UPDATE_WORKFLOW.md")
+    for term in ("默认只读", "不能重建缺失的注册表", "read_only=False", "单独授权", "validate_registry()"):
+        assert term in workflow
+    assert "公共接口变更影响检查" in _read("AGENT_RULES.md")
+
+
+@pytest.mark.parametrize("included", [False, True])
+def test_index_requires_kb_fixture(tmp_path, monkeypatch, included):
+    from tools.doc_consistency_checker import DocConsistencyChecker
+
+    fixture = "tests/unit/conftest.py"
+    (tmp_path / fixture).parent.mkdir(parents=True)
+    (tmp_path / fixture).touch()
+    tracked = ["modules/trae_test/utils/knowledge_retriever.py"]
+    if included:
+        tracked.append(fixture)
+
+    def index(cmd, cwd):
+        if cmd[1] == "ls-files":
+            return chr(0).join(tracked).encode()
+        return b""
+
+    monkeypatch.setattr("tools.doc_consistency_checker.subprocess.check_output", index)
+    checker = DocConsistencyChecker(tmp_path)
+    checker.check_index(checkout=True)
+    assert any(fixture in issue["message"] for issue in checker.issues) == (not included)
+
+
+@pytest.mark.parametrize("name", ["config_manager", "env_bootstrap", "secret_provider"])
+def test_partial_account_import_requires_dependency(name, tmp_path, monkeypatch):
+    from tools.doc_consistency_checker import DocConsistencyChecker
+
+    source = f"modules/auto_test/core/{name}.py".encode()
+
+    def index(cmd, cwd):
+        if "--numstat" in cmd:
+            return b""
+        if cmd[1] == "grep":
+            assert "--cached" in cmd
+            return source + bytes([0])
+        return source
+
+    monkeypatch.setattr("tools.doc_consistency_checker.subprocess.check_output", index)
+    checker = DocConsistencyChecker(tmp_path)
+    checker.check_index()
+    assert checker.exit_code() == 2
+    for dep in ("modules/auto_test/account_manager.py", "configs/accounts.yaml"):
+        assert any(dep in issue["message"] for issue in checker.issues)
+
+
+def test_partially_staged_unit_fixture(monkeypatch, tmp_path):
+    from tools.doc_consistency_checker import DocConsistencyChecker
+
+    def index(cmd, cwd):
+        if "--name-only" in cmd and cmd[1] == "diff":
+            return b"tests/unit/conftest.py\n"
+        return b""
+
+    monkeypatch.setattr("tools.doc_consistency_checker.subprocess.check_output", index)
+    checker = DocConsistencyChecker(tmp_path)
+    checker.check_index()
+    assert [w["type"] for w in checker.warnings] == ["INDEX_PARTIAL_FIXTURE"]
