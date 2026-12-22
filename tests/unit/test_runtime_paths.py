@@ -19,6 +19,29 @@ def test_runtime_dir_creates_named_runtime_directory(tmp_path, monkeypatch):
     assert reports.is_dir()
 
 
+def test_simulation_runtime_is_confined_to_its_isolated_root(tmp_path, monkeypatch):
+    project = Path(tmp_path)
+    simulation = project / ".runtime" / "simulations" / "phase1b"
+    monkeypatch.setattr("modules.trae_test.utils.runtime_paths.project_root", lambda: project)
+    monkeypatch.setenv("TEST_ERP_SIMULATION_ROOT", str(simulation))
+
+    reports = runtime_dir("reports")
+
+    assert reports == simulation / ".runtime" / "reports"
+    assert reports.is_dir()
+    assert reports.resolve().is_relative_to((project / ".runtime" / "simulations").resolve())
+
+
+@pytest.mark.parametrize("suffix", ["..", "../../workspace/12", "../../outside"])
+def test_simulation_runtime_rejects_roots_outside_runtime_sandbox(tmp_path, monkeypatch, suffix):
+    project = Path(tmp_path)
+    with monkeypatch.context() as scoped:
+        scoped.setattr("modules.trae_test.utils.runtime_paths.project_root", lambda: project)
+        scoped.setenv("TEST_ERP_SIMULATION_ROOT", str(project / ".runtime" / "simulations" / suffix))
+        with pytest.raises(ValueError, match="simulation root"):
+            runtime_dir("reports", create=False)
+
+
 @pytest.mark.parametrize("kind", ["", "/tmp", "../outside", "reports/../../outside"])
 def test_runtime_dir_rejects_unsafe_paths(kind):
     with pytest.raises(ValueError):

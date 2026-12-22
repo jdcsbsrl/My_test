@@ -70,7 +70,7 @@ def test_missing_rule_blocks_export_and_short_cases_export_15_columns(monkeypatc
         用例状态="正常",
         _runtime_scenario_ids=["R1"],
     )
-    partial = service.generate(requirement, "DEMO", candidate=reset)
+    partial = service.generate(requirement, "123", candidate=reset)
     assert partial["status"] == "generation_failed"
     assert "R2" in partial["design"]["gaps"][0]
     assert not partial["release_decision"]["can_deliver"]
@@ -81,17 +81,17 @@ def test_missing_rule_blocks_export_and_short_cases_export_15_columns(monkeypatc
         预期结果="显示订单列表",
         _runtime_scenario_ids=["R2"],
     )
-    result = service.generate(requirement, "DEMO", candidate=[reset, query])
+    result = service.generate(requirement, "123", candidate=[reset, query])
     assert result["status"] == "ready", result["generation_errors"]
     assert result["release_decision"]["can_deliver"]
     legacy = [dict(row) for row in (reset, query)]
     for row in legacy:
         row.pop("_runtime_scenario_ids")
-    repaired = service.generate(requirement, "DEMO", candidate=legacy)
+    repaired = service.generate(requirement, "123", candidate=legacy)
     assert repaired["status"] == "ready_with_warnings"
     assert repaired["design"]["case_indices"] == {"R1": [1], "R2": [2]}
     assert repaired["release_decision"]["can_deliver"]
-    assert service.generate(requirement, "DEMO", candidate=legacy[:1])["status"] == "generation_failed"
+    assert service.generate(requirement, "123", candidate=legacy[:1])["status"] == "generation_failed"
     calls = []
 
     class Provider:
@@ -103,7 +103,7 @@ def test_missing_rule_blocks_export_and_short_cases_export_15_columns(monkeypatc
             return [query]
 
     service.provider_factory = lambda **kwargs: Provider()
-    supplemented = service.generate(requirement, "DEMO", provider="self-hosted-llm")
+    supplemented = service.generate(requirement, "123", provider="self-hosted-llm")
     assert calls == [["R2"]]
     assert supplemented["status"] == "ready" and len(supplemented["cases"]) == 2
     path = ExcelGenerator.generate(result["cases"], str(tmp_path / "design.xlsx"))
@@ -119,6 +119,25 @@ def test_missing_rule_blocks_export_and_short_cases_export_15_columns(monkeypatc
     fixed = Path(ExcelGenerator.generate_excel(result["cases"], "销售查询", requirement_id="123"))
     assert fixed.name == "测试用例.xlsx" and fixed.parent.name == "123_销售查询"
     assert workspace_manager.validate_file_path(str(fixed))[0]
+    from modules.trae_test.utils import knowledge_retriever as kr
+    from modules.trae_test.utils.case_registry import CaseRegistry
+    from tools import test_portfolio as tp
+    import os
+
+    audit = service.gateway.audit(str(fixed), "all", {"block_on_fail": False})
+    assert audit.passed, audit.to_dict()
+    registry = CaseRegistry(tmp_path / "data/private/case_registry.sqlite3")
+    for case in result["cases"]:
+        registry.save(case, "123")
+    assert len(registry.list_cases("123")) == 2
+    tp.publish_portfolio(tmp_path / "workspace")
+    monkeypatch.setattr(kr, "find_project_root", lambda _: str(tmp_path))
+    retriever = kr.KnowledgeRetriever.__new__(kr.KnowledgeRetriever)
+    os.utime(fixed, (1000000000, 1000000000))
+    hits = retriever.search_historical_cases("销售订单", requirement_id="123")
+    assert len(hits) == 2 and hits[0]["source"].endswith("123_销售查询/测试用例.xlsx")
+    assert not retriever.search_historical_cases("销售订单", requirement_id="12")
+    assert retriever._search_workspace_excel("销售订单", 3) == hits
 
 
 def test_normalized_evidence_keeps_numeric_boundaries():
@@ -151,3 +170,66 @@ def test_trace_preserves_declarations_and_distinguishes_separators():
     for step in ("（1）点击查询按钮", "1、点击查询按钮"):
         assert trace_design(pool, [dict(row, 用例步骤=step)])["case_indices"]["R1"] == [1]
     assert "R2 重置清空条件" in trace_design(pool, [row])["warnings"][0]
+
+
+def test_impact_followup():
+    from modules.trae_test.utils.case_design import investigate
+
+    class Fake:
+        def search_business_rules(self, q):
+            return (
+                [dict(rule_id="old", title="POD 按钮使用平台备注", lifecycle_status="active")]
+                if q == "销售店铺"
+                else []
+            )
+
+    result = investigate("销售店铺新增设置", Fake())
+    assert {"日志", "导出", "按钮", "平台备注", "分配"} <= result["检索线索"].keys()
+    assert any("多SKU" in x for x in result["调查方向"])
+
+
+def test_late_rule_expansion_and_status():
+    from modules.trae_test.utils.case_design import investigate
+    from modules.trae_test.utils.knowledge_retriever import KnowledgeRetriever
+
+    for rule, status in [
+        ({}, "legacy"),
+        ({"status": "published"}, "unknown"),
+        ({"status": "active"}, "active"),
+        ({"status": "deprecated"}, "deprecated"),
+    ]:
+        label, source = KnowledgeRetriever._get_lifecycle_metadata(rule)
+        assert label == status
+
+        class Fake:
+            def search_business_rules(self, q):
+                if q != "销售店铺":
+                    return []
+                return [dict(rule="普通说明", lifecycle_status="legacy") for _ in range(10)] + [
+                    dict(
+                        rule_id="late",
+                        file_title="示例",
+                        rule="文" * 1400 + "POD 按钮 平台备注",
+                        lifecycle_status=label,
+                        status_source=source,
+                    )
+                ]
+
+        result = investigate("销售店铺新增设置", Fake())
+        assert ("平台备注" in result["检索线索"]) == (status != "deprecated")
+        if status != "deprecated":
+            clue = next(x for x in result["检索线索"]["销售店铺"] if x.get("rule_id") == "late")
+            assert "POD" in clue["规则摘要"] and clue["file_title"] == "示例" and clue["status_source"] == source
+        if status != "active":
+            assert result["首轮状态"] == "未发现现行规则"
+
+
+def test_split_report_names():
+    from modules.trae_test.utils.case_design import investigate
+
+    class Fake:
+        def search_business_rules(self, query):
+            return []
+
+    result = investigate("1003869 销售与商品销量报表按条件导出", Fake())
+    assert {"1003869", "销售报表", "商品销量报表"} <= result["统计"].keys()

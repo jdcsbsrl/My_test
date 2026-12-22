@@ -43,17 +43,61 @@ def writer(root):
         raise ValueError(f"本地数据库操作失败，请检查目录权限和磁盘空间：{exc}") from exc
 
 
-def locate(root, number, title=None):
+def iteration(value=None):
+    if value in (None, "current", "本期"):
+        day = today()
+    elif value in ("next", "下期"):
+        day = today() + timedelta(days=14)
+    else:
+        day = date.fromisoformat(value)
+    return period(day)[0]
+
+
+def iteration_directory(day):
+    start, end = period(day)
+    return f"{start:%Y%m%d}-{end:%Y%m%d}"
+
+
+def validate_iteration(path):
+    try:
+        start = date.fromisoformat(path.name[:8])
+        expected = iteration_directory(start)
+    except OverflowError as exc:
+        raise ValueError(f"迭代日期超出范围 {path.name}") from exc
+    if path.name != expected or path.parent.name != str(start.year):
+        raise ValueError(f"迭代与起始年或双周日历不符 {path.name}")
+
+
+def folders(root, number="*"):
+    base = inside(root, root / "需求")
+    for middle in ("", "????????-????????/"):
+        for path in base.glob(f"[0-9][0-9][0-9][0-9]/{middle}{number}_*"):
+            if path.is_dir() and path.name.partition("_")[0].isascii() and path.name.partition("_")[0].isdigit():
+                yield path
+
+
+def schedule(folder, start):
+    path = inside(folder, records(folder) / "iterations.jsonl")
+    events = lines(path)
+    if not events or events[-1]["目标"] != str(start):
+        append_event(path, {"时间": datetime.now(ZONE).isoformat(), "目标": str(start)})
+
+
+def locate(root, number, title=None, *, target=None):
     if not isinstance(number, str) or not re.fullmatch("[0-9]+", number):
         raise ValueError("需求 ID 必须为数字")
     base = inside(root, root / "需求")
-    matches = [inside(base, p) for p in base.glob(f"[0-9][0-9][0-9][0-9]/{number}_*") if p.is_dir()]
+    matches = [inside(base, p) for p in folders(root, number)]
+    for path in matches:
+        if path.parent.parent != base:
+            validate_iteration(path.parent)
     if len(matches) > 1:
         raise ValueError(f"需求 {number} 存在多个目录，先核实归属")
     if matches or title is None:
         return matches[0] if matches else None
     slug = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", title)[:60].strip(" .") or "需求"
-    folder = inside(base, base / str(today().year) / f"{number}_{slug}")
+    start, _ = period(target or today())
+    folder = inside(base, base / str(start.year) / iteration_directory(start) / f"{number}_{slug}")
     folder.mkdir(parents=True, exist_ok=True)
     return folder
 
@@ -220,3 +264,59 @@ def classify(row, day):
         iteration=f"{start} 至 {end}",
         origin=str(period(first)[0]),
     )
+
+
+def plan_title(path, number):
+    """保留标题内部的下划线，避免误用不同编号的模板标题。"""
+    fallback = f"{number} 名称待核实"
+    if not path:
+        return fallback
+    if path.suffix == ".md" and "测试计划" in path.stem:
+        with path.open(encoding="utf-8-sig") as stream:
+            first = stream.readline().strip()
+        m = re.fullmatch(
+            r"#\s*需求\s*" + re.escape(number) + r"(?!\d)[ _：:-]*(.*?)\s*测试计划(?:[（(]修订\s*\d+[）)])?", first
+        )
+        if m and m[1].strip(" _"):
+            return m[1].strip(" _")
+    stem = re.sub(r"^需求\s*" + re.escape(number) + r"(?!\d)[ _-]*", "", path.stem)
+    stem = re.sub(r"(?:^|_)(?:测试计划|TAPD任务|需求工作台|测试用例|阶段记录|测试档案)(?:_修订\d+|_\d.*)?$", "", stem)
+    return stem.strip(" _") or fallback
+
+
+def excel_layout(parts):
+    """返回固定目录中的需求编号，非法路径返回空串。"""
+    if len(parts) not in (4, 5) or parts[0] != "需求" or parts[-1] != "测试用例.xlsx":
+        return ""
+    if not re.fullmatch("[0-9]{4}", parts[1]) or not re.fullmatch("[0-9]+_.+", parts[-2]):
+        return ""
+    if len(parts) == 5:
+        try:
+            validate_iteration(Path(parts[1]) / parts[2])
+        except (ValueError, OverflowError):
+            return ""
+    return parts[-2].partition("_")[0]
+
+
+def historical_workbooks(root, number=None):
+    for path in root.glob("[0-9]" * 8 + "/*.xlsx"):
+        if (
+            path.name.startswith(("~$", "."))
+            or not path.is_file()
+            or path.is_symlink()
+            or not path.resolve().is_relative_to(root.resolve())
+        ):
+            continue
+        try:
+            date.fromisoformat(path.parent.name)
+        except ValueError:
+            continue
+        if number and not re.match(rf"需求{number}(?!\d)", path.name):
+            continue
+        yield path
+    for folder in folders(root, number or "*"):
+        path = folder / "测试用例.xlsx"
+        if not excel_layout(path.relative_to(root).parts):
+            continue
+        if path.is_file() and not path.is_symlink() and path.resolve() == path.absolute():
+            yield path

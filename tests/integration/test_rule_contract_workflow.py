@@ -59,6 +59,15 @@ def test_rule_change_selects_only_affected_case_and_preserves_history(service, t
     assert len(registry.list_cases(active_only=False)) == 7
 
 
+@pytest.mark.parametrize("mapping,expected", [([], "ready_with_warnings"), (["R999"], "generation_failed")])
+def test_unconfirmed_scenario_mapping_keeps_review_warning(service, mapping, expected):
+    draft = candidate("status")
+    draft["_runtime_scenario_ids"] = mapping
+    result = service.generate(RULES["status"], REQUIREMENT_ID, candidate=draft)
+    assert result["status"] == expected
+    assert result["design"]["warnings"]
+
+
 def test_changed_rule_version_does_not_reuse_old_pass(service, tmp_path):
     registry = CaseRegistry(tmp_path / "cases.sqlite3")
     result = service.generate(RULES["status"], REQUIREMENT_ID, candidate=candidate("status"))

@@ -37,7 +37,7 @@ def test_session_scopes_credentials_and_cleans_up_after_query_error(monkeypatch)
     config = SimpleNamespace(env="uat", api_base_url="https://uat.example.invalid/api")
     monkeypatch.setattr(sessions, "get_environment", lambda env: config)
     lookup = Mock(return_value=None)
-    monkeypatch.setattr(sessions, "get_secret", lookup)
+    monkeypatch.setattr(sessions, "scoped_value", lookup)
     credentials = {"token": "fake-token", "clientid": "fake-client", "cookies": []}
     login = Mock(return_value=credentials)
     monkeypatch.setattr(sessions, "_browser_authentication", login)
@@ -46,7 +46,7 @@ def test_session_scopes_credentials_and_cleans_up_after_query_error(monkeypatch)
     with pytest.raises(RuntimeError, match="query failed"):
         with sessions.regression_session("uat"):
             raise RuntimeError("query failed")
-    assert all(call.kwargs["environment"] == "uat" for call in lookup.call_args_list)
+    assert [c.args for c in lookup.call_args_list] == [("uat", "TOKEN", None), ("uat", "CLIENTID", None)]
     login.assert_called_once_with(config)
     client.clear_auth.assert_called_once()
     client.close.assert_called_once()

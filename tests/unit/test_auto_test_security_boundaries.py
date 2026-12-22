@@ -76,6 +76,8 @@ def test_lifecycle_rejects_foreign_worker_and_tenant(monkeypatch):
 
 
 def test_db_fallback_is_tenant_scoped_and_releases_connection(monkeypatch):
+    from modules.auto_test.core.test_data_lifecycle import DataOperationGrant
+
     monkeypatch.setenv("TEST_RUN_ID", "run-a")
     monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
     monkeypatch.setenv("TEST_TENANT_ID", "tenant-a")
@@ -84,6 +86,18 @@ def test_db_fallback_is_tenant_scoped_and_releases_connection(monkeypatch):
     connection.cursor.rowcount = 1
     manager.db_helper = MagicMock()
     manager.db_helper.connect.return_value = connection
+    manager.db_fallback_grant = DataOperationGrant(
+        "test", "run-a", "gw0", "tenant-a", frozenset({"db_fallback"}), "local test", False
+    )
+    manager.register_created_data(
+        "order",
+        "order-1",
+        Mock(),
+        owner_run_id="run-a",
+        owner_worker_id="gw0",
+        owner_tenant_id="tenant-a",
+        owner_environment="test",
+    )
 
     manager._db_fallback_cleanup(
         {
@@ -92,6 +106,7 @@ def test_db_fallback_is_tenant_scoped_and_releases_connection(monkeypatch):
             "run_id": "run-a",
             "worker_id": "gw0",
             "tenant_id": "tenant-a",
+            "environment": "test",
         }
     )
 
@@ -102,10 +117,21 @@ def test_db_fallback_is_tenant_scoped_and_releases_connection(monkeypatch):
 
 
 def test_cleanup_failure_blocks_after_all_items_are_attempted(monkeypatch):
+    from modules.auto_test.core.test_data_lifecycle import DataOperationGrant
+
     manager = LifecycleManagerUnderTest(env="test")
+    manager.operation_grants["cleanup"] = DataOperationGrant(
+        "test", manager.run_id, manager.worker_id, manager.tenant_id, frozenset({"cleanup"}), "local test", False
+    )
     completed = []
-    manager.register_created_data("order", "bad", Mock(side_effect=RuntimeError("bad")))
-    manager.register_created_data("order", "good", lambda: completed.append("good"))
+    ownership = dict(
+        owner_run_id=manager.run_id,
+        owner_worker_id=manager.worker_id,
+        owner_tenant_id=manager.tenant_id,
+        owner_environment=manager.env,
+    )
+    manager.register_created_data("order", "bad", Mock(side_effect=RuntimeError("bad")), **ownership)
+    manager.register_created_data("order", "good", lambda: completed.append("good"), **ownership)
     manager.db_helper = MagicMock()
     fallback = MagicMock()
     fallback.execute.side_effect = RuntimeError("db unavailable")
@@ -115,7 +141,7 @@ def test_cleanup_failure_blocks_after_all_items_are_attempted(monkeypatch):
         manager.execute_cleanup()
 
     assert completed == ["good"]
-    fallback.close.assert_called()
+    manager.db_helper.connect.assert_not_called()
 
 
 def test_db_helper_rejects_environment_mismatch_before_connect(monkeypatch):

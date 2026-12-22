@@ -15,6 +15,15 @@ from faker import Faker
 from pydantic import BaseModel, field_validator
 
 from modules.auto_test.core.db_helper import DBHelper
+from modules.auto_test.core.data_selection import (
+    DataRequest,
+    DataRequirementNotMet,
+    SampleRef,
+    SampleSource,
+    analyze_gap,
+    find_samples,
+    validate_sample,
+)
 
 logger = logging.getLogger(__name__)
 fake = Faker("zh_CN")
@@ -666,10 +675,47 @@ class SalesOrderItemGenerator(BaseDataGenerator):
 class TestDataFactory:
     """测试数据工厂 - 使用实例变量而非类变量，避免子类共享状态污染"""
 
-    def __init__(self):
+    def __init__(self, *, sample_lifecycle=None):
         # 使用实例变量避免 EnhancedTestDataFactory 等子类共享同一字典
         self._generators: dict[str, BaseDataGenerator] = {}
         self._register_generators()
+        self._sample_sources: dict[str, SampleSource] = {}
+        self._sample_lifecycle = sample_lifecycle
+
+    @property
+    def sample_lifecycle(self):
+        if self._sample_lifecycle is None:
+            from modules.auto_test.core.test_data_lifecycle import TestDataLifecycleManager
+
+            self._sample_lifecycle = TestDataLifecycleManager(env="", simulation_only=True)
+        return self._sample_lifecycle
+
+    def register_sample_source(self, source: SampleSource) -> None:
+        from modules.auto_test.core.data_selection import _identifier
+
+        _identifier(source.name)
+        if source.name in self._sample_sources:
+            raise DataValidationError("样本来源名称已注册")
+        self._sample_sources[source.name] = source
+
+    def find(self, request: DataRequest):
+        return find_samples(request, self._sample_sources, self.sample_lifecycle)
+
+    def require(self, request: DataRequest):
+        result = self.find(request)
+        if result.status != "MATCH":
+            raise DataRequirementNotMet(result)
+        return result
+
+    def validate(self, reference: SampleRef, request: DataRequest, *, now=None):
+        return validate_sample(reference, request, self._sample_sources, lifecycle=self.sample_lifecycle, now=now)
+
+    def analyze_gap(self, result, request: DataRequest, checkpoints: dict[str, tuple[str, ...]]) -> dict:
+        return analyze_gap(result, request, checkpoints)
+
+    def create(self, data_type, creator, cleanup, grant):
+        """显式创建隔离模拟数据，授权与归属由生命周期管理器核验。"""
+        return self.sample_lifecycle.create_simulated(data_type, creator, cleanup, grant)
 
     def _register_generators(self) -> None:
         self._generators["string"] = StringGenerator()
@@ -889,8 +935,8 @@ class DatabaseDataGenerator(BaseDataGenerator):
 
 
 class EnhancedTestDataFactory(TestDataFactory):
-    def __init__(self):
-        super().__init__()
+    def __init__(self, *, sample_lifecycle=None):
+        super().__init__(sample_lifecycle=sample_lifecycle)
         self._register_generators()
 
     def _register_generators(self) -> None:

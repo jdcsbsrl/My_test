@@ -189,6 +189,17 @@ class TestAgentGc:
 
 
 class TestEnvBootstrapAndMetrics:
+    @pytest.fixture(autouse=True)
+    def isolate_default(self, monkeypatch):
+        for key in (
+            "TEST_ADMIN_USERNAME",
+            "TEST_ADMIN_PASSWORD",
+            "ERP_ACCOUNT_ROLE",
+            "WEEKLY_REPORT_ROLE",
+            "SALES_VOLUME_ROLE",
+        ):
+            monkeypatch.delenv(key, raising=False)
+
     def test_repo_roots_are_project_root(self):
         pathlib = __import__("pathlib")
         expected = pathlib.Path(__file__).resolve().parents[2]

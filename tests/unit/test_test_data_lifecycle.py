@@ -14,8 +14,21 @@ import pytest
 from modules.auto_test.core.test_data_lifecycle import (
     CleanupFailureError,
     CleanupOwnershipError,
+    DataOperationGrant,
     TestDataLifecycleManager as LifecycleManagerUnderTest,
 )
+
+
+def register_owned(manager, data_id, cleanup):
+    manager.register_created_data(
+        "order",
+        data_id,
+        cleanup,
+        owner_run_id=manager.run_id,
+        owner_worker_id=manager.worker_id,
+        owner_tenant_id=manager.tenant_id,
+        owner_environment=manager.env,
+    )
 
 
 class TestTopologicalSort:
@@ -109,24 +122,48 @@ class TestCleanupMechanism:
 
     def setup_method(self):
         self.manager = LifecycleManagerUnderTest(env="test")
+        self.manager.operation_grants["cleanup"] = DataOperationGrant(
+            self.manager.env,
+            self.manager.run_id,
+            self.manager.worker_id,
+            self.manager.tenant_id,
+            frozenset({"cleanup"}),
+            "local test",
+            simulation_only=False,
+        )
 
     def test_successful_api_cleanup(self):
         """测试API清理成功"""
         mock_task = Mock(return_value=True)
+        register_owned(self.manager, "sim-1", mock_task)
         self.manager.register_cleanup_task(
             mock_task,
+            data_type="order",
+            data_id="sim-1",
         )
 
         self.manager.execute_cleanup()
 
         mock_task.assert_called_once()
 
-    def test_api_failure_with_db_fallback(self):
+    def test_api_failure_with_db_fallback(self, monkeypatch):
         """测试API失败触发兜底清理"""
+        monkeypatch.setattr("modules.auto_test.core.test_data_lifecycle.check_authorization", lambda: None)
+        self.manager.db_fallback_grant = DataOperationGrant(
+            self.manager.env,
+            self.manager.run_id,
+            self.manager.worker_id,
+            self.manager.tenant_id,
+            frozenset({"db_fallback"}),
+            "local test",
+            simulation_only=False,
+        )
         mock_fallback = Mock(return_value=True)
+        register_owned(self.manager, "12345", Mock(side_effect=AssertionError("task owns cleanup")))
         self.manager.register_cleanup_task(
             Mock(side_effect=Exception("API error")),
             fallback=mock_fallback,
+            bind_target=True,
             data_type="order",
             data_id="12345",
         )
@@ -135,15 +172,27 @@ class TestCleanupMechanism:
 
         mock_fallback.assert_called_once()
 
-    def test_both_api_and_db_fail(self):
+    def test_both_api_and_db_fail(self, monkeypatch):
         """测试API和兜底都失败"""
+        monkeypatch.setattr("modules.auto_test.core.test_data_lifecycle.check_authorization", lambda: None)
+        self.manager.db_fallback_grant = DataOperationGrant(
+            self.manager.env,
+            self.manager.run_id,
+            self.manager.worker_id,
+            self.manager.tenant_id,
+            frozenset({"db_fallback"}),
+            "local test",
+            simulation_only=False,
+        )
         self.manager.db_helper = MagicMock()
         mock_conn = MagicMock()
         self.manager.db_helper.connect.return_value = mock_conn
 
+        register_owned(self.manager, "12345", Mock(side_effect=AssertionError("task owns cleanup")))
         self.manager.register_cleanup_task(
             Mock(side_effect=Exception("API error")),
             fallback=Mock(side_effect=Exception("DB error")),
+            bind_target=True,
             data_type="order",
             data_id="12345",
         )
@@ -154,7 +203,7 @@ class TestCleanupMechanism:
     def test_created_data_cleanup(self):
         """测试已创建数据的清理"""
         mock_cleanup = Mock(return_value=True)
-        self.manager.register_created_data("order", "12345", mock_cleanup)
+        register_owned(self.manager, "12345", mock_cleanup)
 
         self.manager.execute_cleanup()
 
@@ -170,11 +219,11 @@ class TestCleanupMechanism:
 
             return cleanup
 
-        self.manager.register_created_data("order", "1", create_cleanup("order1"))
+        register_owned(self.manager, "1", create_cleanup("order1"))
         import time
 
         time.sleep(0.01)
-        self.manager.register_created_data("order", "2", create_cleanup("order2"))
+        register_owned(self.manager, "2", create_cleanup("order2"))
 
         self.manager.execute_cleanup()
 
@@ -192,15 +241,16 @@ class TestCleanupMechanism:
         def cleanup_success():
             cleanup_log.append("success")
 
-        self.manager.register_created_data("order", "fail", Mock(side_effect=Exception("cleanup error")))
-        self.manager.register_created_data("order", "ok", cleanup_success)
+        register_owned(self.manager, "fail", Mock(side_effect=Exception("cleanup error")))
+        register_owned(self.manager, "ok", cleanup_success)
 
         with pytest.raises(CleanupFailureError):
             self.manager.execute_cleanup()
 
         # 成功的清理仍应执行
         assert "success" in cleanup_log
-        fallback_db.close.assert_called()
+        fallback_db.execute.assert_not_called()
+        self.manager.db_helper.connect.assert_not_called()
 
 
 class TestRetryMechanism:

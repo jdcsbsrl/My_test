@@ -52,6 +52,15 @@ def test_cli_passes_user_evidence_to_generation_service(monkeypatch):
             received.update(kwargs)
             return {"status": "missing_knowledge", "cases": [], "questions": []}
 
-    monkeypatch.setattr("modules.trae_test.utils.case_generation_service.CaseGenerationService", lambda: Service())
+    def build_retriever(*, read_only):
+        assert read_only is True
+        return EmptyKnowledge()
+
+    def build_service(*, retriever):
+        assert isinstance(retriever, EmptyKnowledge)
+        return Service()
+
+    monkeypatch.setattr("modules.trae_test.utils.knowledge_retriever.KnowledgeRetriever", build_retriever)
+    monkeypatch.setattr("modules.trae_test.utils.case_generation_service.CaseGenerationService", build_service)
     assert generate_case("销售", "客户管理", requirement="需求", user_evidence="用户依据") == 2
     assert received["user_evidence"] == "用户依据"

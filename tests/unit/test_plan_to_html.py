@@ -273,8 +273,10 @@ def test_history_recovery_and_defect_scope(tmp_path):
     (reports / name).write_text("{}")
     (reports / "requirement_123_sample.json").touch()
 
-    def record(day, sid, state, bug="", env="test"):
+    def record(day, sid, state, bug="", env="test", close=False):
         row = dict(场景=sid, 结果=state, 方式="自动化", 摘要="模拟", 依据=[name], 缺陷=bug)
+        if close:
+            row.update(方式="用户确认", 来源="模拟确认", 日期="2026-12-13", 范围="S2", 缺陷关闭="是")
         batch = dict(需求="12", 时间=f"2026-12-{day} 09:00:00", 环境=env, 轮次="模拟", 明细=[row])
         return dossier(root, "12", batch=batch)["测试档案"]
 
@@ -282,12 +284,14 @@ def test_history_recovery_and_defect_scope(tmp_path):
     record(11, "S2", "失败", "BUG1")
     record(11, "S2", "失败", "BUG1")
     with pytest.raises(PlanFormatError):
-        record(12, "S2", "通过", "BUG1", "uat")
+        record(12, "S2", "通过", "BUG1", "uat", close=True)
     result = record(12, "S2", "通过", "BUG1")
-    assert result["未关闭"] == 0 and len(result["历史"]) == 3
+    assert result["未关闭"] == 1 and len(result["历史"]) == 3
     assert result["累计"]["test"]["待核"] == ["S2"]
-    record(13, "S2", "通过")
-    result = record(14, "S2", "通过", env="uat")
+    result = record(13, "S2", "通过", "BUG1", close=True)
+    assert result["未关闭"] == 0
+    record(14, "S2", "通过")
+    result = record(15, "S2", "通过", env="uat")
     assert not result["累计"]["test"]["待核"]
     assert not result["累计"]["uat"]["待核"]
     assert not result["新增或变更报告"]
@@ -375,6 +379,11 @@ def test_delivery_archive_then_restore_offline(tmp_path, monkeypatch, capsys, ex
         output = json.loads(capsys.readouterr().out)
         assert output["记录已保存"] and output["exit_code"] == expected
         assert bool(output["warnings"]) == bool(expected)
+        if expected == 0:
+            assert report.main() == 0
+            replay = json.loads(capsys.readouterr().out)
+            assert replay["记录已保存"] and replay["exit_code"] == 0
+            assert len(dossier(tmp_path / "workspace", "12")["测试档案"]["历史"]) == 1
     if expected:
         personal = tmp_path / "workspace/个人测试工作台.html"
         if expected == 1:
@@ -515,7 +524,9 @@ def test_legacy_and_build_history(tmp_path, build, review):
     full["环境"] = " TEST "
     dossier(root, "12", batch=full)
     assert full["环境"] == " TEST "
-    saved = dossier(root, "12", batch=event(12, "通过", "B1", build))["测试档案"]
+    closure = event(12, "通过", "B1", build)
+    closure["明细"][0].update(方式="用户确认", 来源="模拟确认", 日期="2026-12-12", 范围="S1", 缺陷关闭="是")
+    saved = dossier(root, "12", batch=closure)["测试档案"]
     assert ("S1" in saved["累计"]["test"]["待核"]) == review
     log = next(root.rglob("execution.jsonl"))
     rows = log.read_text(encoding="utf8").splitlines()
@@ -743,3 +754,187 @@ def test_case_cli_internal_failure(monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["cases", "generate", "-m", "模拟", "-f", "查询", "--requirement", "查询订单"])
     assert cases.main() == 2
     assert "RuntimeError" in capsys.readouterr().err
+
+
+def test_sprint_assignment(tmp_path, monkeypatch):
+    from datetime import date
+    from tools import plan_to_html as cli, requirement_space as space
+    from tools.test_portfolio import portfolio
+    from modules.trae_test.utils.workspace_manager import WorkspaceManager
+
+    monkeypatch.setattr(cli, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(space, "today", lambda: date(2026, 12, 15))
+    root = tmp_path / "workspace"
+    plan = tmp_path / "src.md"
+    plan.write_text(SAMPLE_PLAN, encoding="utf8")
+    page = cli.publish_plan(root, "12", "订单", plan, iteration="2027-01-01")
+    folder = root / "需求/2026/20261230-20270112/12_订单"
+    assert page.parent == folder
+    assert cli.main(["--resume", "12", "--iteration", "下期"]) == 0
+    assert space.locate(root, "12") == folder
+    row = portfolio(root, tmp_path / "none")[0]
+    assert row["target"] == "2026-12-16" and row["origin"] == "2026-12-30"
+    x = folder / "测试用例.xlsx"
+    x.touch()
+    assert WorkspaceManager(str(tmp_path)).validate_file_path(str(x))[0]
+    old = root / "需求/2025/13_原稿"
+    old.mkdir(parents=True)
+    assert space.locate(root, "13", "新名") == old
+    (root / "需求/2025/12_重复").mkdir()
+    with pytest.raises(ValueError, match="多个目录"):
+        space.locate(root, "12")
+
+
+def test_legacy_explore_and_schedule(tmp_path, monkeypatch, capsys):
+    import json
+    from tools import plan_to_html as cli, test_portfolio as tp
+    from modules.trae_test.utils.knowledge_retriever import KnowledgeRetriever
+
+    monkeypatch.setattr(cli, "PROJECT_ROOT", tmp_path)
+    root = tmp_path / "workspace"
+    old = root / "20261203"
+    old.mkdir(parents=True)
+    plan = old / "需求56_测试计划.md"
+    plan.write_text(SAMPLE_PLAN, encoding="utf8")
+    monkeypatch.setattr(KnowledgeRetriever, "__init__", lambda self, *, read_only: None)
+    monkeypatch.setattr(
+        KnowledgeRetriever,
+        "search_business_rules",
+        lambda self, q: [dict(file_title="模拟", rule="POD 按钮", lifecycle_status="legacy")],
+    )
+    assert cli.main(["--resume", "56", "--explore", "销售店铺", "--lookup"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert "按钮" in data["检索线索"]
+    assert data["明确例外复核"] == ["明确例外：按店铺页面不新增入口。"]
+    assert not any("明确例外" in item for item in data["原稿排除线索"])
+    assert any("并发压测 | 排除" in x for x in data["原稿排除线索"])
+    assert all("类型" not in x for x in data["原稿排除线索"])
+    assert cli.main(["--resume", "56", "--iteration", "2026-12-16"]) == 0
+    assert tp.portfolio(root, tmp_path / "none")[0]["target"] == "2026-12-16"
+    assert plan.read_text(encoding="utf8") == SAMPLE_PLAN
+    assert not list(root.rglob("测试计划.md"))
+
+
+def test_report_releases_and_duplicate(tmp_path, monkeypatch, capsys):
+    import sys
+    import json
+    from tools import test_portfolio as tp, requirement_space as space
+
+    monkeypatch.setattr(tp, "ROOT", tmp_path)
+    root = tmp_path / "workspace"
+    old = root / "20261202"
+    old.mkdir(parents=True)
+    (old / "需求12_阶段记录_20261202.md").write_text("## 已发布", encoding="utf8")
+    folder = space.locate(root, "12", "测试", target=space.iteration("2026-12-02"))
+    for day, stage in [("2026-12-18", "已发布"), ("2026-12-20", "待复测")]:
+        space.append_event(space.records(folder) / "stages.jsonl", dict(时间=day, 内容="## " + stage))
+    for year in ("2025", "2026"):
+        (root / "需求" / year / "13_重复").mkdir(parents=True)
+    for day in ("2026-12-02", "2026-12-16"):
+        monkeypatch.setattr(sys, "argv", ["portfolio", "--report", day])
+        tp.main()
+        data = json.loads(capsys.readouterr().out)
+        assert data["发布"] == ["12"] and data["需求"][0]["最新阶段"] == "待复测"
+        assert data["首次发布"] == (["12"] if day == "2026-12-02" else [])
+        assert "13" not in data["新增"] and "13" in data["需核实"] and data["归属待核实"][0]["编号"] == "13"
+
+
+@pytest.mark.parametrize("placeholder", [False, True])
+def test_legacy_title_report(tmp_path, monkeypatch, capsys, placeholder):
+    import json
+    import sys
+    from tools import plan_to_html as cli, test_portfolio as tp
+
+    root = tmp_path / "workspace"
+    old = root / "20261203"
+    old.mkdir(parents=True)
+    plan = old / "需求56_销售店铺_POD获取_开头的属性_测试计划_修订02.md"
+    plan.write_text(SAMPLE_PLAN, encoding="utf8")
+    if placeholder:
+        (root / "需求/2026/56_历史需求").mkdir(parents=True)
+    monkeypatch.setattr(cli, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(tp, "ROOT", tmp_path)
+    for _ in range(2):
+        assert cli.main(["--resume", "56", "--iteration", "2026-12-16"]) == 0
+    capsys.readouterr()
+    monkeypatch.setattr(sys, "argv", ["portfolio", "--report", "2026-12-16"])
+    tp.main()
+    title = "销售店铺_POD获取_开头的属性"
+    assert json.loads(capsys.readouterr().out)["需求"][0]["名称"] == title
+    assert tp.portfolio(root, tmp_path / "none")[0]["title"] == title
+    assert cli.space.locate(root, "56").name == "56_" + ("历史需求" if placeholder else title)
+    assert plan.read_text(encoding="utf8") == SAMPLE_PLAN
+    assert cli.space.plan_title(plan, "999999") == "示例需求"
+
+
+@pytest.mark.parametrize("content", [None, "{", "{}", '{"files":null}'])
+def test_lookup_read_only_failure(tmp_path, monkeypatch, capsys, content):
+    import json
+    from tools import plan_to_html as cli
+    from modules.trae_test.utils.path_utils import PathManager
+    from modules.trae_test.utils.metadata_manager import MetadataManager
+
+    kb = tmp_path / "isolated"
+    monkeypatch.setattr(PathManager, "_kb_base_dir", str(kb))
+    monkeypatch.setattr(cli, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(MetadataManager, "scan_and_register_all", lambda *a, **kw: pytest.fail("unexpected rebuild"))
+    path = kb / "metadata/file_registry.json"
+    if content is not None:
+        path.parent.mkdir(parents=True)
+        path.write_text(content, encoding="utf8")
+    before = {x: x.stat().st_mtime_ns for x in tmp_path.rglob("*")}
+    assert cli.main(["--resume", "56", "--explore", "POD", "--lookup"]) == 1
+    output = json.loads(capsys.readouterr().out)
+    assert output["检索异常"] and output["调查方向"]
+    assert {x: x.stat().st_mtime_ns for x in tmp_path.rglob("*")} == before
+
+
+def test_read_only_registry_reload(tmp_path, monkeypatch):
+    from modules.trae_test.utils.path_utils import PathManager
+    from modules.trae_test.utils.knowledge_retriever import KnowledgeRetriever
+    from modules.trae_test.utils.metadata_manager import MetadataManager
+
+    monkeypatch.setattr(PathManager, "_kb_base_dir", str(tmp_path))
+    path = tmp_path / "metadata/file_registry.json"
+    path.parent.mkdir()
+    path.write_text('{"files":{},"tags":{}}', encoding="utf8")
+    stamp = path.stat().st_mtime_ns
+    kb = KnowledgeRetriever(read_only=True)
+    kb.refresh_registry()
+    assert kb.list_available_files() == []
+    for action in (kb.add_file, kb.update_file):
+        with pytest.raises(PermissionError):
+            action("sample")
+    assert path.stat().st_mtime_ns == stamp and not (tmp_path / "data").exists()
+    path.rename(path.with_suffix(".offline"))
+    calls = []
+    monkeypatch.setattr(MetadataManager, "scan_and_register_all", lambda *a: calls.append(1))
+    with pytest.raises(FileNotFoundError):
+        kb.refresh_registry()
+    assert not calls
+    with pytest.raises(FileNotFoundError):
+        KnowledgeRetriever()
+    with pytest.raises(ValueError, match="初始化失败"):
+        KnowledgeRetriever(read_only=False)
+    assert calls == [1]
+
+
+def test_invalid_period_isolated(tmp_path, monkeypatch, capsys):
+    import sys
+    import json
+    from tools import test_portfolio as tp, requirement_space as space
+
+    monkeypatch.setattr(tp, "ROOT", tmp_path)
+    root = tmp_path / "workspace"
+    space.locate(root, "12", "正常", target=space.iteration("2026-12-02"))
+    bad = root / "需求/2026/20261202-20261216/13_订单"
+    bad.mkdir(parents=True)
+    tp.publish_portfolio(root)
+    monkeypatch.setattr(sys, "argv", ["portfolio", "--report", "2026-12-02"])
+    tp.main()
+    data = json.loads(capsys.readouterr().out)
+    assert data["归属待核实"][0]["编号"] == "13"
+    assert data["新增"] == ["12"]
+    with pytest.raises(ValueError):
+        space.locate(root, "13", "订单")
+    assert not list(bad.iterdir())

@@ -39,6 +39,22 @@ def design_scenarios(requirement: str) -> list[dict]:
     return pool
 
 
+def impact_queries(text):
+    """只产生调查方向，不把推测当成业务规则。"""
+    groups = [
+        ("设置|配置|开关|启用|禁用", ["默认值 存量数据", "配置变更日志", "配置导出", "生效时间 店铺隔离"]),
+        ("店铺", ["销售店铺操作日志", "销售店铺导出"]),
+        ("拉取|同步|获取|Shopify|平台订单", ["平台订单拉取", "重新同步 覆盖 幂等", "来源字段 特殊值"]),
+        ("属性|SKU|商品匹配", ["销售订单 SKU 属性", "订单详情", "销售订单导出", "商品匹配 单SKU 多SKU"]),
+        ("POD", ["POD 属性", "销售订单导出 POD 属性1至4", "POD 按钮 平台备注", "POD 单SKU 多SKU 属性分配"]),
+        ("字段|列表|报表", ["筛选 排序 空值", "导出 字段权限"]),
+        ("金额|费用|价格", ["汇率 精度 舍入", "退款 报表 对账"]),
+        ("库存|占用", ["可用库存 释放", "库存流水 出入库"]),
+        ("状态|审批", ["状态流转 撤销", "操作权限 批量 关联单据"]),
+    ]
+    return list(dict.fromkeys(q for pattern, queries in groups if re.search(pattern, text, re.I) for q in queries))
+
+
 def design_prompt(query: str) -> str:
     pool = design_scenarios(query)
     lines = [
@@ -47,6 +63,9 @@ def design_prompt(query: str) -> str:
         "至少一个明确操作和一个可观察预期，不按分点数量凑字。",
         "另附 _runtime_method_evidence 对象，以实际采用的方法名为键，以步骤或预期中的原文片段为值。",
     ]
+    probes_to_check = impact_queries(query)
+    if probes_to_check:
+        lines.append("关联调查方向（先核实数据来源与消费方，禁止直接当成预期）：" + "、".join(probes_to_check))
     if len(pool) > 1:
         lines.append("每项另附 _runtime_scenario_ids 字符串数组，列出该用例实际验证的规则编号。")
     for rule in pool:
@@ -149,4 +168,104 @@ def trace_design(pool: list[dict], drafts: list[dict]) -> dict:
         "review": reviews,
         "warnings": warnings,
         "missing_ids": [key for key, indices in links.items() if not indices],
+    }
+
+
+def investigate(text, retriever):
+    """限定两轮，只回传可追溯线索，匹配本身不代表规则适用。"""
+    topics = impact_queries(text)
+    numbers = re.findall(r"(?<!\d)\d{7}(?!\d)", text)
+    objects = re.findall(
+        r"POD|Shopify|销售店铺|订单属性|库存|金额|审批|SKU|商品销量报表|销售报表|销售订单|采购单|供应商|采购补货",
+        text,
+        re.I,
+    )
+    if "销售与商品销量报表" in text:
+        objects.append("销售报表")
+    if not objects:
+        objects = [
+            word.strip()
+            for word in re.split(r"新增|增加|调整|修改|支持|设置|优化|[，。、\s\d]+", text)
+            if len(word.strip()) >= 2
+        ]
+    seeds = list(dict.fromkeys(numbers[:1] + objects))[:5] or [text[:40]]
+    found, counts, triggers = {}, {}, {}
+    tags = "导出 日志 按钮 平台备注 匹配 分配 同步 流水 退款 WMS POD 审批 库存 金额 SKU 拉取 属性 配置 开关 列表 平台订单 状态 价格 费用 Shopify 获取 启用 设置 字段 店铺 报表 占用 禁用".split()
+
+    def search(term, expand=False):
+        if term in found:
+            return
+        hits = retriever.search_business_rules(term)
+        candidates = []
+        for r in hits:
+            status = r.get("lifecycle_status", "unknown")
+            meta = {
+                k: r[k]
+                for k in (
+                    "rule_id",
+                    "id",
+                    "file",
+                    "file_id",
+                    "file_title",
+                    "module",
+                    "source_file",
+                    "revision",
+                    "lifecycle_status",
+                    "status_source",
+                    "title",
+                    "name",
+                )
+                if k in r
+            }
+            body = " ".join(str(x) for k, x in r.items() if k not in meta and k != "status") or str(
+                r.get("title") or r.get("name") or ""
+            )
+            source = " ".join((str(r.get("title", "")), str(r.get("name", "")), body))
+            signals = [k for k in tags if k.lower() in source.lower()]
+            usable = status in ("active", "legacy", "unknown")
+            if expand and usable:
+                for k in signals:
+                    triggers.setdefault(k, []).append([term, meta.get("file_id"), meta.get("rule_id", meta.get("id"))])
+            pos = body.find(term)
+            if pos < 0:
+                pos = next((body.find(k) for k in signals if k in body), 0)
+            start = max(0, pos - 60)
+            meta.update(
+                规则摘要=("…" if start else "") + body[start : start + 220] + ("…" if len(body) > start + 220 else ""),
+                关联词=signals,
+                用途="核实适用性" if status == "active" else "仅调查，不作验收依据" if usable else "历史参考，不扩展",
+            )
+            candidates.append((meta, set(signals), status))
+        chosen = []
+        seen = set()
+        while candidates and len(chosen) < 8:
+            best = max(
+                range(len(candidates)),
+                key=lambda i: (
+                    candidates[i][2] in ("active", "legacy", "unknown"),
+                    len(candidates[i][1] - seen),
+                    candidates[i][2] == "active",
+                ),
+            )
+            meta, signals, _ = candidates.pop(best)
+            chosen.append(meta)
+            seen.update(signals)
+        counts[term] = dict(
+            命中=len(hits), 现行=sum(x.get("lifecycle_status") == "active" for x in hits), 展示=len(chosen)
+        )
+        found[term] = chosen
+
+    for term in seeds:
+        search(term, True)
+    directions = list(dict.fromkeys(topics + impact_queries(" ".join(triggers))))
+    for term in ("导出", "日志", "按钮", "平台备注", "匹配", "分配", "同步", "流水", "退款", "WMS", "POD"):
+        if term in triggers or any(term in x for x in directions):
+            search(term)
+    return {
+        "调查方向": directions,
+        "检索线索": found,
+        "统计": counts,
+        "扩展依据": {k: v[:4] for k, v in triggers.items()},
+        "首轮状态": "存在现行规则，需核实适用范围" if any(counts[k]["现行"] for k in seeds) else "未发现现行规则",
+        "提示": "非现行规则仅用于追查。展示为节选，缺少证据不判通过。",
     }

@@ -20,7 +20,7 @@ def reset_singletons() -> None:
     execution_auth.ExecutionAuthManager._instance = None
     SecretManager._instance = None
     TokenManager._instance = None
-    LoginService._instance = None
+    LoginService.reset()
 
 
 class TestAgentProgress:
@@ -121,6 +121,17 @@ class TestEnvironment:
 
 
 class TestSecretManager:
+    @pytest.fixture(autouse=True)
+    def isolate_default(self, monkeypatch):
+        for key in (
+            "TEST_ADMIN_USERNAME",
+            "TEST_ADMIN_PASSWORD",
+            "ERP_ACCOUNT_ROLE",
+            "WEEKLY_REPORT_ROLE",
+            "SALES_VOLUME_ROLE",
+        ):
+            monkeypatch.delenv(key, raising=False)
+
     def setup_method(self):
         reset_singletons()
 
@@ -217,7 +228,7 @@ class TestExecutionAuth:
         reset_singletons()
 
     def test_manager_reads_authorization_from_environment(self, monkeypatch):
-        monkeypatch.setenv(execution_auth.AUTHORIZATION_ENV_VAR, "approval-from-secure-environment")
+        monkeypatch.setenv(execution_auth.AUTHORIZATION_ENV_VAR, "true")
         monkeypatch.setenv("AUTHORIZED_BY", "qa")
         monkeypatch.setenv("AUTHORIZED_AT", "2026-07-27T10:00:00")
 
@@ -441,6 +452,10 @@ class TestLoginService:
         assert result["token"] == "cached"
 
     def test_login_success_stores_token_and_last_response(self, monkeypatch):
+        monkeypatch.setenv("TEST_ENV", "uat")
+        monkeypatch.setenv("UAT_WEB_BASE_URL", "http://127.0.0.1:18765")
+        monkeypatch.setenv("UAT_WEB_API_BASE_URL", "http://127.0.0.1:18765")
+        monkeypatch.setenv("UAT_ALLOWED_ORIGINS", "http://127.0.0.1:18765")
         response = SimpleNamespace(
             status_code=200,
             json=lambda: {"code": 200, "data": {"access_token": "fresh"}},

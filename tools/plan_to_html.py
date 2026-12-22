@@ -86,14 +86,31 @@ def personal_records(root: Path) -> dict:
 
 def dossier(root, number, stage="", note="", *, personal=True, batch=None, index=None):
     if not (stage or note or batch is not None):
-        return _dossier(root, number, personal=personal, index=index)
+        return knowledge_view(root, number, _dossier(root, number, personal=personal, index=index))
     index = {}
     with space.writer(root):
         result = _dossier(root, number, stage, note, personal=personal, batch=batch, index=index)
     if root.resolve() == (PROJECT_ROOT / "workspace").resolve():
         result["工作台待刷新"] = refresh(root, number, index=index)
         result["记录已保存"] = True
-    return result
+    return knowledge_view(root, number, result)
+
+
+def knowledge_view(root, number, archive):
+    """知识投影失败不得改变原测试归档结果或发布建议。"""
+    try:
+        if __package__:
+            from .requirement_knowledge import summarize
+        else:
+            from requirement_knowledge import summarize
+        archive["知识沉淀"] = summarize(root, number, archive)
+    except Exception as exc:
+        archive["知识沉淀"] = {
+            "状态": "待确认",
+            "问题": f"知识投影失败（{type(exc).__name__}），请单独核查",
+            "候选": [],
+        }
+    return archive
 
 
 def _dossier(
@@ -142,6 +159,10 @@ def _dossier(
         "需求目录": str(folder) if folder else None,
         "最新计划": str(plans[-1]) if plans else None,
         "阶段记录": history,
+        "旧阶段事件": [
+            {"内容": e.read_text(encoding="utf-8-sig").strip(), "时间": e.name.split("_阶段记录_")[-1][:8]}
+            for e in events
+        ],
     }
     data = personal_records(root) if personal else None
     if plans:
@@ -184,7 +205,7 @@ def scenario_signature(scene: dict) -> str:
         fields["业务规则"] = [fields["规则编号"], fields["业务规则"]] if fields.get("业务规则") else fields["规则编号"]
     keys = ("目标", "前置", "数据", "步骤", "通过标准", "失败即缺陷", "待确认", "业务规则", "影响版本")
     values = [scene["status"], *(fields.get(k, "") for k in keys)]
-    values.extend((k, fields[k]) for k in ("实际入口", "数据准备") if fields.get(k))
+    values.extend((k, fields[k]) for k in ("实际入口", "数据准备", "检查点", "关联用例") if fields.get(k))
     return hashlib.sha256(json.dumps(values, ensure_ascii=False).encode()).hexdigest()
 
 
@@ -268,6 +289,19 @@ def _parse_tables(lines: list[str]) -> list[dict[str, Any]]:
             index += 1
         tables.append({"headers": headers, "rows": rows})
     return tables
+
+
+def exclusion_clues(text):
+    sections = _split_sections(text.splitlines())
+    result = [x for x in _parse_bullets(sections.get("摘要", [])) if x.startswith(("不测", "暂缓"))]
+    for table in _parse_tables(sections.get("排除项和未决问题", [])):
+        col = next((i for i, k in enumerate(table["headers"]) if k.startswith("类型")), None)
+        if col is None:
+            continue
+        for row in table["rows"]:
+            if len(row) > col and row[col].startswith(("排除", "暂缓", "待确认", "知识缺口")):
+                result.append(" | ".join(row))
+    return list(dict.fromkeys(result))
 
 
 def _parse_bullets(lines: list[str]) -> list[str]:
@@ -626,6 +660,7 @@ def refresh(root, number, *, recover=None, index=None):
                 plan = payload(source, versions[-1] if versions else None, task if task.exists() else None, number)
                 plan["ledger"] = archive.get("测试档案", {})
                 plan["progress"] = archive["阶段记录"][-1:] or []
+                plan["knowledge"] = archive.get("知识沉淀", {})
                 html = render_html(plan, DEFAULT_TEMPLATE.read_text(encoding="utf8"))
                 space.publish(folder, "需求工作台.html", html.encode(), recover=recover)
             elif recover:
@@ -648,15 +683,18 @@ def refresh(root, number, *, recover=None, index=None):
     return warnings
 
 
-def publish_plan(root, number, title, source, task=None, *, notices=None):
+def publish_plan(root, number, title, source, task=None, *, notices=None, iteration=None):
     with space.writer(root):
         payload(source, None, task, number)
-        folder = space.locate(root, number, title)
+        target = space.iteration(iteration) if iteration else None
+        folder = space.locate(root, number, title, target=target)
         for filename in (("测试计划.md", "TAPD任务.md") if task else ("测试计划.md",)):
             space.check_current(folder, filename)
         if task:
             space.publish(folder, "TAPD任务.md", task.read_bytes())
         space.publish(folder, "测试计划.md", source.read_bytes())
+        if target:
+            space.schedule(folder, target)
     warnings = refresh(root, number)
     if notices is not None:
         notices.extend(warnings)
@@ -671,6 +709,8 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--plan", type=Path, help="计划 Markdown 路径")
     mode.add_argument("--resume", help="按需求 ID 恢复项目档案")
     parser.add_argument("--record", type=Path, help="随 --resume 追加脱敏测试轮次 JSON")
+    parser.add_argument("--lookup", action="store_true", help="随 --explore 使用知识检索 API 扩展线索")
+    parser.add_argument("--explore", help="按需求文字生成关联检索方向并对照已有计划，配合 --resume")
     parser.add_argument("--summary", action="store_true", help="仅显示最近一轮、累计缺口和发布建议")
     parser.add_argument("--publish", help="按需求编号发布计划和固定工作台")
     parser.add_argument("--title", help="首次建档的需求名称")
@@ -683,7 +723,39 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--refresh", action="store_true", help="单独重建两级工作台，不追加业务记录，单独刷新失败返回 2")
     parser.add_argument("--check", action="store_true", help="只读核对需求交付文件及两级工作台指纹，检查发现异常返回 1")
     parser.add_argument("--recover", help="指定已核实的需求工作台当前指纹，先备份再刷新")
+    parser.add_argument("--iteration", help="首次归档或调整排期，本期、下期、YYYY-MM-DD")
     args = parser.parse_args(argv)
+    if args.iteration is not None and (
+        not args.iteration
+        or not (args.resume or args.publish)
+        or any((args.check, args.refresh, args.stage, args.note, args.record, args.summary))
+    ):
+        parser.error("--iteration 仅随 --publish 或单独 --resume 使用")
+    if args.lookup and not args.explore:
+        parser.error("--lookup 需要 --explore")
+    if args.explore is not None:
+        if (
+            not args.resume
+            or not args.explore.strip()
+            or any(
+                (
+                    args.refresh,
+                    args.check,
+                    args.record,
+                    args.summary,
+                    args.iteration,
+                    args.stage,
+                    args.note,
+                    args.recover,
+                    args.out,
+                    args.publish,
+                    args.previous,
+                    args.tapd,
+                    args.title,
+                )
+            )
+        ):
+            parser.error("--explore 仅配合 --resume 与非空需求文字")
     if args.recover and not args.refresh:
         parser.error("--recover 需要 --refresh")
     if args.refresh or args.check:
@@ -701,6 +773,58 @@ def main(argv: list[str] | None = None) -> int:
                 or args.template != DEFAULT_TEMPLATE
             ):
                 parser.error("--resume 不能与计划输出选项一起使用")
+            if args.explore:
+                sys.path.insert(0, str(PROJECT_ROOT))
+                from modules.trae_test.utils.case_design import impact_queries
+
+                archive = dossier(PROJECT_ROOT / "workspace", args.resume, personal=False)
+                result = dict(
+                    需求=args.resume,
+                    复核原稿=archive["最新计划"],
+                    调查方向=impact_queries(args.explore),
+                    核查="对照原稿排除项与场景，逐项查证，不据关键词判覆盖",
+                )
+                if args.lookup:
+                    from modules.trae_test.utils.case_design import investigate
+                    from modules.trae_test.utils.knowledge_retriever import KnowledgeRetriever
+
+                    try:
+                        result.update(investigate(args.explore, KnowledgeRetriever(read_only=True)))
+                    except (OSError, ValueError) as exc:
+                        result["检索异常"] = (
+                            f"{type(exc).__name__}：知识库不可用，请核对注册表和文件。未执行修复，继续核对需求和历史材料。"
+                        )
+                if archive["最新计划"]:
+                    old = Path(archive["最新计划"]).read_text(encoding="utf-8-sig")
+                    result["原稿排除线索"] = exclusion_clues(old)
+                    result["明确例外复核"] = [
+                        x
+                        for x in _parse_bullets(_split_sections(old.splitlines()).get("摘要", []))
+                        if x.startswith("明确例外")
+                    ]
+                print(json.dumps(result, ensure_ascii=False))
+                return 1 if "检索异常" in result else 0
+            if args.iteration:
+                root = PROJECT_ROOT / "workspace"
+                target = space.iteration(args.iteration)
+                with space.writer(root):
+                    folder = space.locate(root, args.resume)
+                    if not folder:
+                        legacy = dossier(root, args.resume, personal=False)
+                        if not legacy["最新计划"]:
+                            raise ValueError("未找到固定需求目录或历史测试计划")
+                        folder = space.locate(
+                            root,
+                            args.resume,
+                            space.plan_title(Path(legacy["最新计划"]), args.resume),
+                            target=space.iteration(Path(legacy["最新计划"]).parent.name),
+                        )
+                    space.schedule(folder, target)
+                warnings = refresh(root, args.resume)
+                print(
+                    json.dumps(dict(记录已保存=True, 计划迭代=str(target), 工作台待刷新=warnings), ensure_ascii=False)
+                )
+                return refresh_code(warnings)
             if args.refresh or args.check:
                 root = PROJECT_ROOT / "workspace"
                 folder = space.locate(root, args.resume)
@@ -751,7 +875,13 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error("--publish 只接受 --plan、--title、--tapd")
             notices = []
             path = publish_plan(
-                PROJECT_ROOT / "workspace", args.publish, args.title or "需求", args.plan, args.tapd, notices=notices
+                PROJECT_ROOT / "workspace",
+                args.publish,
+                args.title or "需求",
+                args.plan,
+                args.tapd,
+                notices=notices,
+                iteration=args.iteration,
             )
             if notices:
                 print(

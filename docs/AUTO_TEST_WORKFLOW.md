@@ -1,12 +1,89 @@
 ---
 title: auto_test 模块工作流程
 purpose: 自动化测试执行、数据生命周期和报告
-version: 3.6.0
-updated: 2026-12-14
+version: 3.19.17
+updated: 2026-12-18
 authority: 专项规范
 ---
 
 # auto_test 模块工作流程
+
+## 销售订单固定分类的 SKU 种类数
+
+需求 1003845 的多产品种类请求为 28，按种类数达到阈值核验。多产品种类数量请求为 35，按最终库存 SKU 去重种类数与阈值精确相等核验。组合商品展开子 SKU，组合外壳不重复计数。该口径由用户确认，TEST 管理员对 2、3、4 个种类各抽查 20 条订单。独立全集和其他角色范围仍需单独验证。
+
+组合子项的 groupSkuId 与父项一致时作为组合归属处理，子项仍须具有有效 SKU 且无进一步明细。身份冲突、缺少可核实父项或多层明细继续保留证据不足。TEST 补查 5、6 个种类，分别有 20、19 条通过严格解析，6 个种类另有 1 条明细身份待核实。
+
+## 销售订单异步导出授权
+
+需求 1003531 的销售创建用例标记为 `sales_export_create`。CI 销售分片 14 默认排除该标记，保留其余原有选择。需要执行这两项时，应显式选择用例并提供当前运行的独立授权。基础 `AUTO_TEST_AUTHORIZED` 不授予创建或任务读取权限。
+
+由获准操作者通过 `SALES_EXPORT_GRANTS_FILE` 指定受保护的本地授权文件，并明确设置当前租户。文件为 JSON 数组，每条记录包含 `environment`、`run_id`、`worker_id`、`tenant_id`、`operations`、`authorized_by` 和布尔值 `simulation_only`。创建记录的 `operations` 为 `["create:export:sales_order"]`，任务读取记录为 `["read"]`。异步用例需要两条独立授权，列表提交用例仅使用创建授权。文件身份须与当前 Harness 上下文和租户一致。禁止将授权文件提交到仓库或由 CI 自动生成授权。
+
+## 销售导出内容对账
+
+内容对账入口 `test_sales_export_content_reconciliation` 消费显式提供的 `sales_export_verified_artifact` 和 `sales_export_comparison_evidence` fixture。默认均无证据，门禁保留 PARTIAL。调用方须提供已验证任务的文件摘要及任务 ID、独立来源、同环境和角色范围、筛选摘要、可比快照、行粒度、完整性证明及已确认的字段映射。来源读取须由调用方按既有授权机制另行核验。
+
+对账区分确认的缺失、多余、重复和字段差异。无法证明来源完整性时不判多余，无法证明导出完整性时不判缺失。金额仅按显式 decimal 字段精确比较，未确认舍入和空值规则时保留证据不足。结果只记录计数和字段名。
+
+## 商品销量订单来源分页
+
+销量订单对账和组合 SKU 样本查找共用订单头分页校验。每页核对 total、订单编号、重复和空页，预算耗尽或 total 变化时保留证据不足。订单详情、作废过滤、时间窗、店铺范围和组合 SKU 规则仍由原调用方处理。找到组合样本可提前停止，不能据此推定全集已扫描。即使页数及数量一致，真实快照与角色可见范围仍须独立核实。
+
+## 商品销量维度、库存与导出对账
+
+类目销量和库存使用 Decimal 累加，类目订单数仍按明细订单数之和的上界核对。库存按接口返回的 total 遍历全部页，核对 total 稳定性及实际行数，保留 200 页预算。缺少稳定行主键时，行数一致不能证明无重复或快照一致。
+
+实时及异步 SKU 文件共用多工作表解析，校验 SKU 和销量列，调用方负责关闭工作簿。异步对账继续使用导出前后查询快照及原任务匹配规则。此解析不授予创建、轮询或下载真实任务的权限。
+
+销售订单和商品销量的导出任务列表共用分页契约，核对 total 稳定性、每页行数和页数预算。销售订单继续独立核验任务身份、权限及归属。商品销量原 `list_export_tasks` 入口保留兼容调用。
+
+固定页大小且 total 表示行数时，排序、任务列表及 SKU 查询共用 `expected_rows_on_page` 计算指定页理论行数。各来源仍独立核验身份、快照和异常；无 total 的来源保留原终止契约。
+
+库存数量和 SKU 导出销量要求显式有限数值，使用 Decimal 精确比较。空白、布尔值、非法数值及无缓存公式均不能作为零。普通和异步 SKU 导出共用解析；有缓存的数值公式使用缓存值。任务身份的所有已提供别名须合法且一致。
+
+数值字符串使用 ASCII 数字、可选正负号、小数点及科学计数法，允许首尾空白。拒绝下划线、分组符及内部空白。每个 SKU 工作表须有唯一的 SKU 列和销量列，`库存SKU` 与 `SKU编码` 同时出现时按歧义拒绝。其他业务列可重复。
+
+## CI 影响范围离线计划
+
+`python tools/ci_impact_plan.py` 从标准输入读取 JSON，包含 `cases`、`dependencies` 和 `changes`。用例使用登记记录中的 `case_id`、`script_id` 和 `content.优先级`。依赖图以仓库相对文件路径为键，值为直接依赖路径列表。空列表表示已核实的叶节点，缺少节点表示依赖未知。
+
+计划输出 `selected`、`excluded`、`offline_review` 和 `unmodeled_changes`。有变更时保留 P0，沿依赖图核对直接及间接影响，未知范围进入离线复核。变更文件未纳入依赖图时，所有用例进入离线复核，避免遗漏共享配置或夹具影响。工具只生成建议，不执行测试、不修改 CI 配置，也不授予真实环境权限。依赖图的完整性由提供方核实，缺少证据时不得据此缩减正式回归。
+
+可使用 `python tools/ci_impact_plan.py --git-base HEAD` 从本地 Git 读取相对指定 tree 或 ref 的变更，包括暂存、工作区及未忽略的未跟踪文件。此时标准输入只提供 `cases` 和 `dependencies`，不得同时提供 `changes`。引用不可用时命令返回 2，不联网获取引用。CI 应由调用方明确指定比较基准及已核实的依赖图。
+
+回归入口可用 `python tools/run_regression.py --ci-impact-input .runtime/reports/impact.json --ci-impact-base HEAD` 预览同一计划。输入文件须为仓库相对路径，格式为 `cases`、`dependencies`，或在不使用 `--ci-impact-base` 时额外提供 `changes`。预览不应用选例，不打开登记库，不允许与 `--execute` 或其他选择参数组合。输出中的 `selection_applied` 为 `false`。
+
+两个入口均拒绝任何层级的重复 JSON 键及非标准数值常量，输入错误返回 2。回归预览不应用角色或范围筛选，显式传入 `--role` 或 `--scope` 返回 2。输出中的 `role_applied` 和 `scope_applied` 均为 `false`。
+
+## 候选脚本离线准入预检
+
+`python tools/candidate_admission.py` 从标准输入读取 `case`、`script_id`、`evidence` 和可选的 `knowledge_sources`。用例使用现有 15 字段契约，脚本节点须位于模块测试目录。规则绑定用例须提供经知识检索 API 获得的对应来源供审核。
+
+首次预检可省略证据以取得 `case_digest` 和 `script_digest`。四个证据阶段 `business_basis`、`authorization_review`、`offline_tests`、`authorized_validation` 各需 `confirmed: true`、非空 `reference`、上述两个摘要及原始 `script_id`。最后一项还需 `environment` 为 `test` 或 `uat` 且 `authorized: true`。证据由调用方提供并负责核实，预检只核对绑定及字段，输出 `evidence_verified: false`。
+
+预检调用现有用例与代码审核规则，禁用审核日志持久化。返回 0 仅表示可交人工登记复核，缺证据或审核未通过返回 2。工具不执行脚本、不授予权限、不登记用例。正式登记继续使用已有 `CaseRegistry.save` 和版本关联流程。
+
+预检仅接受可静态确认的测试函数节点。带方括号的参数化节点缺少精确实例存在性证明时拒绝预检，不执行候选脚本。可使用不带参数实例后缀的函数节点进行函数级预检。
+
+## 执行证据诊断建议
+
+`python tools/execution_advice.py` 从标准输入读取场景结果列表或包含 `current_scenario_results` 的执行摘要。建议依据结构化失败码及检查点编号，保留场景、尝试和运行摘要引用。原始异常文本、业务值及凭据不进入输出。建议始终标记根因尚未确认，不修改执行结论、门禁或档案。关闭模型连接时同一输入得到相同输出。
+
+诊断和统计共用执行模型的场景编号规则。无法安全展示的合法编号使用摘要引用。诊断命令将非法记录和未知失败码的计数写入标准错误。CI 计划另列每项依赖完整性，P0 必选项仍可同时进入离线复核。
+
+## CI 稳定性离线统计
+
+`python tools/execution_metrics.py` 从标准输入读取完整尝试记录的 JSON 数组或 JSONL。按运行和场景分组，重复尝试身份报错，缺首轮或序号不连续的场景计为不完整。首次失败率以首轮 PASS、FAIL、ERROR 为分母，FAIL 和 ERROR 为失败。重试率以同一分母中存在后续尝试的场景为分子。P95 使用这些场景所有有效尝试耗时的最近秩，非法耗时单独计数。失败原因按首轮结构化代码计数。仅有最终场景摘要时无法计算首次失败率及重试率。
+
+单条尝试的 JSON 对象也可作为单行 JSONL 输入。缺少尝试身份的单对象仍报错。
+
+## 账号与身份核验
+
+- 账号配置见 [环境配置说明](../configs/README.md)。TEST 和 UAT 普通功能均优先本环境管理员，仅在未指定角色且管理员凭据均未填写时兼容旧默认账号。权限测试明确指定环境和角色，按角色隔离会话。单角色任务可用进程默认角色，多角色对照必须为每个角色新建浏览器上下文并显式传入 `LoginPage(page, config=config, role=role)`。每次仅核查获准范围，某一角色缺凭据时继续其他独立项。
+- 离线自检使用 `python tools/account_manager.py --check --env test --role leader`。回归预览使用 `python tools/run_regression.py --env test --role leader`。真实执行仍须符合授权要求。pytest 可使用进程变量 `ERP_ACCOUNT_ROLE`，专项角色变量必须与其一致。
+- UI 在提交前核对指定角色与配置账号，登录成功后再核对返回身份。正常登录失败返回 False，身份不符或成功后缺少身份证据时抛出异常。同一上下文禁止跨角色复用。回归 API 会话使用目标环境配置并核验指定角色。登录名匹配只能证明使用了配置的账号。权限验收还要独立比对角色、可见店铺与业务范围，报告分别记录预期角色、身份核验、权限证据和结论。无法核验时保留未验证状态，禁止用管理员代替。自行实现登录的脚本也要独立核对。
+- 账号、令牌、密码和会话内容不得写入报告。正式账号路径仅支持 test 和 uat，test_env 仅保留端点配置兼容。
 
 ## 模块定位
 
@@ -34,6 +111,16 @@ authority: 专项规范
 2. 在 test 先跑通主流程，再测异常、边界、条件组合、权限、数据一致性和受影响回归。缺陷修复后保留原失败记录，关联编号，复测原数据和相邻场景。用户反馈通过与自动化实测分别记来源。无明确通过依据不推进 UAT。
 3. 已明确 test 通过且 UAT 部署后，按当前授权在 UAT 精简复测。选择核心路径、P0、已修复缺陷、高风险权限、关键计算、环境差异和必要关联项。工作台保留 P0、关键路径、历史缺陷、新增和变化项，普通 P1 每个复测分组（缺省按波次）取首个未排除项。P2 有风险时按明确理由加入。推荐仅作初筛，不设比例，不用优先级代替风险分析，核对原缺陷、版本及风险，未选项写明原因。单独核实账号、配置、数据。发现差异仅扩展受影响项，必要时回 test 修复回归。
 4. 分环境记录执行依据、版本、报告路径、缺陷、风险及下一步。UAT 通过仅给出发布建议，不自动发布。收到上线反馈后整理待确认知识，不擅自写库。
+
+### 需求执行的环境与证据校验
+
+登记入口自动补入的 P0 必须由授权方在 AUTO_TEST_AUTHORIZED_CASE_IDS 中列出；未覆盖时停止执行。多个用例编号以空格或逗号分隔。
+
+- `--env test|uat` 同时传入 Pytest；执行前核对 `TEST_ENV`、Pytest 参数及实际加载的配置，归档前核对 Harness 记录。环境冲突时停止业务动作，保留诊断，退出 2，不写正常验收档案。
+- `--erp-build-version`（兼容 `--build-version`）填写已核实的 ERP 部署版本。也可使用对应环境的 `TEST_ERP_BUILD_VERSION` / `UAT_ERP_BUILD_VERSION`。未知时保留空值，不能用旧的通用构建变量、Git SHA 或脚本摘要替代。
+- `--coverage`、`--retest incomplete` 和累计门禁使用相同的证据有效性检查。计划条件、检查点、规则、用例版本、脚本或 ERP 版本变化，或原证据缺失时，重新核实受影响场景。未确认版本时不得继承历史通过结论。
+- 确认失败无正式编号时记录“待关联”，仍可通过 `--retest failed` 发现并复测；取得真实编号后可用 `--defect-id 场景=编号` 关联。复测通过后保留待关闭状态，正式关闭须有人工或用户确认记录。
+- `--case-id` 与 `--requirement-id` 不可组合。登记入口会列出请求、补入 P0 和拟执行范围，并记录实际执行范围；授权需覆盖补入项。
 
 ## 支持的测试环境
 
@@ -69,7 +156,41 @@ authority: 专项规范
 python tools/run_regression.py --env test --scope module
 python tools/run_regression.py --env test --case-id CASE-ID
 python tools/run_regression.py --env test --requirement-id REQ-DEMO --impact-query "销售订单查询完整业务规则"
+python tools/run_regression.py --requirement-id 1004106 --plan
+python tools/run_regression.py --requirement-id 1004106 --coverage
+python tools/run_regression.py --requirement-id REQ-DEMO
+python tools/run_regression.py --requirement-id REQ-DEMO --env test --retest failed
+python tools/run_regression.py --requirement-id REQ-DEMO --env test --retest incomplete
 ```
+
+`--plan` 只读恢复正式需求计划与用例登记，不登录或查询 ERP。`--coverage` 另为每个登记的节点启动本地 `pytest --collect-only` 进程，并核对稳定场景标记和检查点标记；只收集节点，不运行测试函数或连接 ERP。子进程使用 `AUTO_TEST_COLLECT_ONLY=true`：Harness 在初始 conftest 和测试模块导入前移除 `AUTO_TEST_AUTHORIZED`、`AUTHORIZED_BY`、`AUTHORIZED_AT`，拒绝非 `--collect-only` 启动，并拦截 socket/DNS/连接入口；本地观察器契约验证了收集期导入不会访问模拟业务服务。离线模块导入和正常 Pytest 收集仍可继续。收集过程的 Pytest 产物写入 `.runtime/reports/runs/<coverage_run_id>/master/`。
+
+覆盖率输出分别报告检查点定义完整率、用例关联率、脚本登记率、脚本文件存在率、节点可收集率、稳定身份匹配率、脚本可执行率、检查点映射率和完整自动化覆盖率。节点可收集不代表其稳定场景或必需检查点映射完整。`--env test` 和 `--env uat` 的累计结果严格隔离；UAT 分母取档案中 UAT 正式累计范围，不回退读取 TEST。实际验证完成率只计当前场景计划指纹有效、所有必需检查点结果完整、精确 attempt 事件可追溯的确认通过或确认失败场景；需求通过率另计完整有效的通过场景。历史档案缺少检查点证据、attempt 关联、计划指纹、来源报告或环境累计范围时，指标输出 `NOT_COMPUTABLE` 和 `rate: null`，不以脚本登记或旧报告状态补算。空场景集合不视为完整。非法检查点、无关联用例、缺少脚本、节点不可收集、稳定身份不匹配或检查点映射不完整均保留为独立缺口。计划缺失或无效时输出 `PLAN_UNAVAILABLE`/`PLAN_INVALID` 并返回 2；不生成候选正式映射，不追加正式历史。单独提供 `--requirement-id` 生成完整的需求范围执行计划，并以受限本地 `collect-only` 核对节点；不执行测试函数。
+
+### 按需求执行与缺陷复测
+
+```powershell
+# 预览当前需求的完整范围、检查点、登记用例、可收集脚本节点及缺口
+python tools/run_regression.py --requirement-id 需求ID --env test
+
+# 执行当前环境的完整需求范围；需用户当前任务授权和已有执行授权
+python tools/run_regression.py --requirement-id 需求ID --env test --execute --build-version BUILD-ID
+
+# 从该环境累计档案选取仍未关闭的失败场景；默认只预览
+python tools/run_regression.py --requirement-id 需求ID --env test --retest failed
+python tools/run_regression.py --requirement-id 需求ID --env test --retest failed --execute --build-version BUILD-ID
+
+# 选择失败、部分验证、数据不足、阻断、跳过和未执行场景补测
+python tools/run_regression.py --requirement-id 需求ID --env test --retest incomplete --execute --build-version BUILD-ID
+```
+
+需求范围执行先核对稳定场景、登记用例版本、脚本节点及检查点映射，再将冻结的需求计划交给一个真实 Pytest 进程执行。结果保留 Harness 结构化计划、每次 attempt、精确检查点事件引用、JUnit 和旧 `test-summary.json`，并经 `ReleaseQualityGate` 汇总。映射缺失场景会继续作为门禁分母并列入未执行原因，不会静默丢弃。
+
+首次失败有真实编号时可提供 `--defect-id S01=BUG-123`，支持重复绑定多个场景。没有编号时保留确认失败及原始证据，登记状态为待关联。后续数据不足、阻断、跳过、异常、部分验证或整场景通过均不会关闭该事项。`--retest failed` 从对应环境的未解决记录恢复候选，提供真实编号后可关联复测，正式关闭须人工或用户确认。一个场景有多个待关联失败时，归档关联记录须用 `关联失败时间` 指定原始失败时间。TEST 与 UAT 独立，UAT 通过不能关闭 TEST 失败。单个缺陷专项通过不会自动把整场景判为通过，仍须补齐整场景检查点。
+
+每次结果仅在结构化 attempt、检查点、场景签名及用例版本可追溯时写入需求累计档案。相同批次重放幂等；写档案成功但需求或个人工作台刷新失败时会单独返回刷新状态，不会重跑测试或再次追加历史。自动化门禁通过也不等于业务验收或发布授权。
+
+隔离的本地模拟根仅允许 `.runtime/simulations/<名称>`，使用 `--simulation-root` 时 Pytest 网络连接会被拒绝，所有计划、报告、登记表、档案和工作台均写在该模拟根中。模拟根不能与正式需求或真实环境档案混用。当前 `1004106:S01/S02` 仍是候选映射；没有正式计划前不得归档为该需求的正式验收结果。
 
 ### 执行所选范围或已登记用例
 
@@ -172,7 +293,19 @@ UI自愈事件进入运行报告并标记需复核定位器，高风险动作同
 
 ## 命令行会话与登记用例报告
 
-回归入口优先使用当前环境提供的Token和clientid；缺少任一项时，用环境账号进行浏览器登录并在内存中取得API会话。
+离线自检可省略 `--check`。用 `--role default` 查看本次运行将选择的角色，摘要同时列出环境默认角色。未显式传角色时，配置文件和进程中的 ERP_ACCOUNT_ROLE、WEEKLY_REPORT_ROLE、SALES_VOLUME_ROLE 均参与选择，同名键优先进程值，不同声明归一化后冲突时退出 2。单独指定角色只检查该角色。浏览器模式将导致账号丢失的高级变量单列为覆盖原因。
+
+日常 UI 登录自检使用 `python tools/account_manager.py --check --mode browser`，只核对账号配置及影响账号的冲突。直接 API 登录使用 `--mode api`，另查环境参数、加密开关和选中前缀的加密载荷。默认 `--mode full` 还检查 Token 冲突和重复。无账号时别名下同值 Token 或加密载荷提示重复，不能据此判定可登录。完整检查缺直接 API 条件返回 1，配置冲突返回 2。所有模式只检查配置，不发起登录。
+
+账号自检以实际选中的账号前缀为准。不同别名下的 TOKEN 和 ENCRYPTED_LOGIN_PASSWORD 不自动拼接。未生效或冲突的认证参数返回 2，提示变量名与目标前缀，核实身份后再调整。别名重复且值一致时返回 1。该检查不阻止使用完整账号单独执行浏览器登录。
+
+LoginService 创建时绑定有效角色，退出上下文、嵌套其他角色或变更进程角色均不改变已有实例。换角色请新建实例。显式切换环境会清除旧令牌，显式角色沿用，隐式默认按目标环境重新选择。凭据缓存按环境、角色及是否隐式分开。离线自检独立读取指定来源，同一前缀的 USERNAME、PASSWORD、TOKEN、ENCRYPTED_LOGIN_PASSWORD 按整组覆盖。旧 TEST 默认账号只作后备，与 TEST_ADMIN 并存时提示选择结果，不按别名冲突阻断。
+
+回归会话内默认构造的客户端和页面沿用当前环境，嵌套退出或异常后恢复外层。会话外默认按 TEST_ENV，跨线程使用时显式传配置。账号自检按角色别名列出文件及进程来源变量，冲突时核对整组配置。直接 API 登录只接受启用加密的 ENCRYPTED_LOGIN_PASSWORD，拒绝明文 password 参数。--method api 缺载荷时预检失败，--method auto 无可复用令牌且缺直接登录条件时使用浏览器。
+
+回归会话按目标环境、角色选取同一前缀的 Token 和 ClientID。缺少任一项时，只有环境级 ClientID、加密密钥和对应角色的加密登录载荷都齐备才自动尝试直接 API 登录。其余情况通过授权的浏览器登录取得内存会话。认证被拒、身份不一致或无法核验时停止该会话，不自动换账号或改用其他认证方式。
+
+多角色 API 对照分别使用 `regression_session("test", role="admin")` 和 `regression_session("test", role="member")`，可嵌套并独立关闭。`get_login_service("uat", role="leader")` 每次返回独立服务，保留实例复用其有效令牌，调用 `close()` 释放资源。无环境参数的操作沿用当前绑定环境。`reset()` 用于全局清理，单角色退出用 `clear_token()`。
 不再要求用户手工提取加密密钥；会话结束清除HTTP认证和Cookie，不保存认证文件。已提供但失效的Token仍按真实失败报告，不无条件重试业务请求。
 `python tools/auto_login.py --env uat`默认检查浏览器会话；`--method api`保留需要完整加密配置的原API登录方式。
 单独运行登录工具不会给后续进程持久化Token；后续回归入口自行建立会话。
@@ -186,6 +319,35 @@ UI自愈事件进入运行报告并标记需复核定位器，高风险动作同
 仅在获准的环境、账号和用例范围内选择标记。pytest -m smoke 检查登录、核心页面加载和最小导出，pytest -m core 检查库存查询、商品销量及关键导出。完整回归分开运行单元、集成和 UI，长流程单列。标记不授予写权限。
 保留 .runtime/reports/test-summary.json、.runtime/reports/test-attempts.jsonl、Allure 结果及启用时的失败截图和 trace。检查重试前的失败，不能仅看最后一次。
 调用 tools/run_regression.py 的默认执行分支时，0 可交付，1 BLOCKED，2 其他不可交付。调用方必须拦截两个非零值。预览成功只代表计划可生成。结构审核 1 为警告的约定不适用于回归、pytest 或专项命令。
+
+### 稳定场景执行记录（试点）
+
+需要跨脚本重构保留身份的用例可同时标记需求编号与稳定场景编号：
+
+```python
+@pytest.mark.requirement("1004106")
+@pytest.mark.scenario_id("1004106:S01")
+```
+
+`requirement_id` 必须是数字字符串，稳定场景 ID 使用 `{requirement_id}:{原计划场景编号}`，不得使用函数名、文件名、Excel 行号或列表位置代替。每个稳定节点只能声明一个 `requirement` 与一个 `scenario_id`；编号前缀必须完全一致，场景编号在同一轮收集范围内必须唯一。缺字段、重复标记、重复 ID 或跨需求 ID 均在收集阶段以退出码 2 终止，业务测试执行数为 0。可选 `defect_retest` 也必须唯一且非空。当前源码将 `1004106:S01`、`1004106:S02` 分别标在销售订单与平台异常分页用例上，但 `python tools/plan_to_html.py --resume 1004106 --summary` 未找到正式需求计划，因此这两个 ID 与原计划编号的对应关系仍待核实，不能据此写入正式需求历史。
+
+缺陷复测可在稳定场景上附加 `@pytest.mark.defect_retest("BUG-编号")`，执行计划和结果会保留该关联。
+
+稳定场景可用一个或多个 `@pytest.mark.checkpoint("PAGE_SIZE_OPTIONS")` 声明场景内检查点；编号须为唯一大写稳定 ID。测试通过 `execution_checkpoints.record(id, status, evidence=..., reason=..., observation=...)` 写入本次 attempt 的脱敏观察。状态支持 `PASS`、`FAIL`、`DATA_NOT_READY`、`PARTIAL`、`BLOCKED` 和 `NOT_APPLICABLE`；`NOT_APPLICABLE` 还必须给出 `applicability_basis`，数据不足不得伪装为业务不适用。PASS/FAIL/NOT_APPLICABLE 必须提供证据引用，非通过状态必须提供原因。未产生观察的已声明检查点自动记为 `NOT_EXECUTED`。
+
+检查点 `FAIL` 会把当前 Pytest call 报告标为失败，因此 Pytest、JUnit、Allure、结构化结果、旧 test-summary、全局质量门禁及最终退出码均保留失败；业务脚本不需要再加一条重复的 `assert`。在同一次尝试中，已确认的必需检查点 FAIL 优先于之后的 `pytest.skip`、数据不足、PARTIAL 或 teardown 异常；主结果保持 FAIL，后续状态及证据缺口作为次要事件保留。重试仍逐次记录，当前最终结果与历史重试失败分别判定。失败优先于同一场景的 PARTIAL。全部检查点为 `NOT_APPLICABLE` 时场景为 `NOT_APPLICABLE`，不算已验证通过；至少一个 PASS 且其余均为真实业务不适用时才可为 PASS。没有检查点定义、没有业务观察、缺少必需检查点或空检查点集均为不完整，不能计为 PASS。实际可用性、数据不足和部分验证分别保留。
+
+每条检查点结果的 `attempt_event_id` / `attempt_evidence` 精确指向对应 `test-attempts.jsonl` 行，分页检查点使用独立证据引用并保存脱敏观察值。结构化场景保留 `XFAIL`、非严格 `XPASS` 与严格 XPASS 语义；非严格 XPASS 仍需复核，不能自动关闭关联缺陷；严格 XPASS 按失败传播。每次重试保留独立 attempt，最终门禁按当前结果计算；若之前曾失败后通过，最终状态仍为需复核，不把历史失败抹去。只有 Pytest 未失败但场景为数据不足、部分验证、阻断或证据异常时，Harness 才以退出码 2 标记不完整；确认失败返回 1，P0 跳过仍依项目规则返回 2。
+
+收集计划把所有场景检查点 ID 汇总到 `checkpoint_ids`，各场景保留自己的检查点集合。没有正式计划时，`formal_requirement_plan_unavailable` 仍是映射缺口；脚本标记检查点不代表这些检查点已获正式需求确认。
+
+串行执行的计划、上下文、结果和摘要位于 `.runtime/reports/runs/<run_id>/master/`。xdist Worker 只写本地 `collection-plan.json`（明确标记为收集快照）、`test-attempts.jsonl`、`scenario-results.jsonl` 和 `scope=worker` 的局部摘要；Worker 摘要不产生交付门禁结论。控制端在 Worker 结果汇总后写全局 `execution-plan.json`、按 Worker 归属的完整 `scenario-results.jsonl` 和 `scope=global` 的唯一质量门禁摘要。控制端校验 Worker 计划集合及运行身份，Worker 崩溃、缺少收集计划、计划不一致、缺少结果或汇总证据异常均保留为 `worker_errors` / 证据错误，不能因 xdist 自身退出码为 0 而判完整通过；这类完整性错误会阻止全局质量门禁交付。
+
+每条结构化结果通过 `attempt_id` 关联一次完整尝试，通过 `attempt_events` 与 `evidence` 精确指向该 Worker 的 `test-attempts.jsonl` 行 `event_id`。重试保留每次尝试，摘要列出重试前失败的场景。`execution-context.json` 记录环境、入口、代码版本及可确认的构建、角色和操作范围；未知范围留空，不写凭据。计划保留计划版本、选择理由、节点、检查点、依赖、缺口和未映射数；没有正式需求计划时明确留空版本并记录映射缺口，不将候选编号当作业务确认。结果保留本次 attempt 的检查点结果；缺少正式检查点到需求场景的核对时仍不视为正式映射。
+
+全局摘要包含 `planned_scenarios`、`executed_scenarios`、`unique_completed_scenarios`、`not_executed_scenarios`、`attempt_count`、`retry_initial_failure_scenarios`、`evidence_complete`、`worker_errors`、`process_exit_code` 和质量门禁。收集计划失败和关键证据写入失败必须以非零退出；门禁计算异常也必须非零退出并记为验证不完整。`--collect-only` 单独记为 `COLLECT_ONLY`，其未执行场景仍计入缺口。数据不足、部分证据、权限/环境受阻、断言失败和自动化异常使用不同的结构化状态与原因码。结构化记录不复制原始错误文本；详细诊断沿用现有 Pytest、Allure 和 CI 日志渠道。
+
+仅全局 `execution-summary.json` 通过现有 `ReleaseQualityGate` 对已标记场景做补充判定。该门禁只覆盖本次稳定场景切片，不代表需求整体或发布验收。检查点明确失败时，旧 `test-summary.json`、JUnit、Allure、结构化结果、全局门禁与 Pytest/CI 退出码应一致显示失败；XFAIL/XPASS 另保留 Pytest 预期失败语义。无标记旧测试保持既有执行和报告兼容性。
 
 ## 专项回归索引
 
@@ -239,7 +401,9 @@ pytest modules/auto_test/tests/test_export_requirement_1003531.py -m slow --env 
 
 ## 销售订单分页回归（需求 1004106）
 
-`modules/auto_test/tests/test_pagination_requirement_1004106.py` 在当前销售订单列表上验证每页 20、100、300、500、1000、2000 条，并检查总数、换页和返回第一页。用例必须使用至少 2000 条的列表，不能把数据筛小到不足 2000 条后声称验证了 2000 行分页。大页面响应体可能无法由 Playwright 的 `response.json()` 解码；响应 HTTP 200、分页选择值、列表总数和实际渲染订单均正常时，不应把测试驱动解析大响应体失败判为分页失败。页大小切换最长等待 90 秒。
+`modules/auto_test/tests/test_pagination_requirement_1004106.py` 在销售订单和平台异常列表上保留每页 20、100、300、500、1000、2000 条、总数、业务码及翻页断言，并将页大小选项、请求参数、返回行数、总数稳定性、20/2000 页导航、跨页身份和原有断言分别记录为检查点。实际总数不足 2000 时不提前终止：继续验证可执行的页大小、请求、当前返回数、总数和导航检查；`PAGE_SIZE_2000_FULL` 记为 `DATA_NOT_READY`，因此整场景只能是 `PARTIAL`，不能因 Pytest 函数正常结束而作为通过交付。少数据检查点只表示当前样本不足以检验完整 2000 行，不将 2000 解释为业务规则。总数 0、20、21、35、1999、2000、2001 的本地模拟分别覆盖无数据、整页边界、跨页、不足完整 2000 行、满 2000 行和 2000 后续页。
+
+Playwright 无法解析大页响应但页面仍有可见行时，行数检查点记 `PARTIAL` 并继续其他检查。实际观察与有效断言不符仍记录 `FAIL`。跨页唯一性要由场景提供已确认的唯一键；当前 1004106 正式计划和键字段尚未找到，脚本保留 `unique_key_field` 扩展参数但不猜测字段，因此当前跨页检查点仍会提示证据不足。没有独立完整全集时，即使两页键互异，也不能据此证明更大范围不存在遗漏。`1004106:S01/S02` 目前仅为经用户允许的候选映射；正式计划缺失，不写入正式需求验收档案。页大小切换最长等待 90 秒。
 
 ## 库存同步未发货订单口径（需求 1004021）
 
@@ -277,6 +441,28 @@ CI 从同名 secret 读取订单号。当前矩阵用例有显式跳过标记，
 
 人工或用户确认证据使用有效日历日期 YYYY-MM-DD，归档审核时检查。读取旧档案时兼容文件名和哈希两种标记，原文保留。第二版归档同时校验批次、场景指纹、报告标记。旧版报告标记无法追溯校验。
 
-同环境、同场景在最近失败后已经整体验证通过，后续同构建专项关闭缺陷可保留通过。整体验证早于失败或后续专项构建不明、不同，先标待复核，核实部署与影响范围。仍有未关闭缺陷时失败优先。只有专项通过时保留部分验证。UAT 通过还需晚于有效的 test 通过。
+同环境、同场景在最近失败后已经整体验证通过，后续同构建专项关闭缺陷可保留通过。整体验证早于失败或后续专项构建不明、不同，先标待复核，核实部署与影响范围。整场景执行结果与未解决失败分别保留，任何未关联失败或未关闭缺陷均阻断质量门禁。只有专项通过时保留部分验证。UAT 通过还需晚于有效的 test 通过，且对应 TEST 未解决事项须先处理。
 
 **待复核不等于需要重新测试。** 助手必须先核查历史轮次、原始报告、缺陷修复、部署与计划变更、用户已确认的证据。结论仍有效时保留并注明依据。仅对确认受影响或确有验证缺口的场景安排补测。不得仅因版本号缺失、工作台异常、历史记录格式变化或跨会话恢复而要求全量重测。证据不足时保留待复核并说明还需核实什么，不推定通过。
+
+## 条件取数与样本复用
+
+使用现有 `TestDataFactory` 或 `EnhancedTestDataFactory` 注册明确获准的来源，按 `DataRequest` 调用 `find`、`require` 和 `validate`。来源须核实当前环境、角色权限、仓库店铺范围、数据版本、有效期及关联关系。来源须遵守查询截止时间。默认工厂不连接业务数据库。
+
+`find` 返回脱敏缺口及已满足的样本，`require` 在必要条件或数量不足时抛出 `DataRequirementNotMet`。缓存只保存进程内引用，命中后重新读取验证。查询预算耗尽、权限不足、来源不可用或超时均不能证明全库无匹配。可通过 `analyze_gap` 确认哪些独立检查点还能继续核实。
+
+仅对样本就绪检查点使用 `FindResult.record_readiness`。业务断言继续单独记录。数量或条件不足记 DATA_NOT_READY 或 PARTIAL，权限、来源及预算阻碍记 BLOCKED，未预期异常由 Harness 记录 ERROR。原有 FAIL 在后续数据不足时继续保留。
+
+`create` 不由查找或验证自动调用。当前扩展仅提供隔离模拟创建，须分别核验创建和清理授权。修改、清理及数据库兜底分别检查操作授权和本轮数据归属。旧生命周期调用方需为准备和清理任务提供目标归属及对应的 `DataOperationGrant`。数据库兜底还需单独提供非模拟的 `db_fallback` 授权。清理失败只写脱敏本地记录。
+
+基础执行授权 `AUTO_TEST_AUTHORIZED` 仅接受 `true`、`1`、`yes`、`on`，忽略大小写和首尾空格。每次检查重新读取。操作授权独立核验。旧接口登记已创建数据时须显式提供环境、批次、worker 和租户，清理任务须引用已登记目标。成功清理后不再执行该目标；失败在下一次显式调用时重试并保留记录。调用方负责确保登记对应实际创建结果。
+
+非模拟来源读取还需在生命周期管理器的 `operation_grants` 中提供 `read:来源名` 对应的 `DataOperationGrant`，其操作包含 `read`，环境及运行归属须匹配。查询、缓存复核和 `validate` 均检查该授权。模拟来源不连接外部系统。
+
+分页及缓存读取前后均重新核验授权。清理任务使用 `bind_target=True` 时，由生命周期管理器将登记的 ID 作为唯一位置参数传给清理及兜底回调。调用方不得另传目标参数。无参数回调须与创建登记时保存的清理回调为同一对象，且不能另配兜底。绑定失败时保留原记录，等待处理。
+
+查找返回前按同一时刻复核全部样本。来源应为不完整样本提供 `verified_fields`，仅有独立证据且满足该字段全部必要条件的检查点可以继续核实。数量不足或证据失效不得记为匹配。
+
+### 归档后的知识整理
+
+阶段录入、直接归档及测试结束后均检查知识待办。TEST、UAT 的证据分别记录，复测和重新打开仅重新核对受影响候选。知识处理异常单独提示，原归档校验、执行退出码及发布建议保持不变。此流程不启动业务测试、不自动入库。

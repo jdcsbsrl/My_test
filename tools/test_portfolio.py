@@ -23,11 +23,68 @@ def registry_index(path: Path) -> dict:
     index = {}
     if path.is_file():
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-            for rid, cid, version, script in db.execute(
-                "SELECT requirement_id,case_id,version,script_id FROM cases WHERE active=1 ORDER BY case_id"
+            has_snapshots = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='script_snapshots'"
+            ).fetchone()
+            digest_column = (
+                "(SELECT digest FROM script_snapshots s WHERE s.case_id=cases.case_id AND s.version=cases.version)"
+                if has_snapshots
+                else "NULL"
+            )
+            for rid, cid, version, script, script_digest in db.execute(
+                f"SELECT requirement_id,case_id,version,script_id,{digest_column} "
+                "FROM cases WHERE active=1 ORDER BY case_id"
             ):
-                index.setdefault(str(rid), {})[cid] = {"version": version, "script": script}
+                index.setdefault(str(rid), {})[cid] = {
+                    "version": version,
+                    "script": script,
+                    "script_digest": script_digest,
+                }
     return index
+
+
+def timeline(row, folder, legacy):
+    origin = row["origin"]
+    target = origin
+    stages = []
+    if folder:
+        if re.fullmatch(r"[0-9]{8}-[0-9]{8}", folder.parent.name):
+            target = origin = str(space.iteration(folder.parent.name[:8]))
+        meta = space.records(folder)
+        plans = space.lines(space.inside(folder, meta / "iterations.jsonl"))
+        if plans:
+            target = plans[-1]["目标"]
+        stages = space.lines(space.inside(folder, meta / "stages.jsonl"))
+
+    def key(event):
+        return str(space.iteration(event["时间"][:10]))
+
+    undated = False
+    for e in legacy:
+        try:
+            if not re.fullmatch("[0-9]{8}", e["时间"]):
+                raise ValueError("无可靠日期")
+            key(e)
+        except ValueError:
+            undated |= e["内容"].splitlines()[:1] == ["## 已发布"]
+        else:
+            stages.append(e)
+    releases = sorted({key(e) for e in stages if e["内容"].splitlines()[:1] == ["## 已发布"]})
+    row.update(releases=releases, firstRelease=releases[0] if releases else "", undated=undated)
+    done = releases[-1] if releases else ""
+    active = {key(e) for e in stages + row["ledger"].get("历史", [])}
+    current = row["iteration"][:10]
+    carry = target < current and row["group"] not in ("历史", "暂停", "进度待核")
+    if carry:
+        active.add(current)
+    row.update(
+        origin=origin,
+        target=target,
+        done=done,
+        carry=carry,
+        activity=sorted(active),
+        periods=sorted(active | {origin, target}),
+    )
 
 
 def project_row(root: Path, number: str, registry: dict, *, index=None) -> dict:
@@ -49,11 +106,13 @@ def project_row(root: Path, number: str, registry: dict, *, index=None) -> dict:
     if not dated:
         dated.append(space.today().strftime("%Y%m%d"))
     source = path or (files[-1] if files else folder)
-    title = re.sub(r"^需求\d+[_ -]*", "", source.stem).split("_")[0]
+    title = folder.name.partition("_")[2] if folder else ""
+    if title in ("", "历史需求", f"{number} 名称待核实"):
+        title = space.plan_title(path or (None if folder else source), number)
     history = archive["阶段记录"]
     row = {
         "id": number,
-        "title": folder.name.split("_", 1)[1] if folder else title or number,
+        "title": title,
         "date": max(dated),
         "first": min(dated),
         "stage": history[-1].splitlines()[0].lstrip("# ") if history else "进度待核实",
@@ -63,6 +122,7 @@ def project_row(root: Path, number: str, registry: dict, *, index=None) -> dict:
         "questions": [],
         "warning": "",
         "estimate": "",
+        "knowledge": archive.get("知识沉淀", {"状态": "待确认"}),
     }
     ledger = archive.get("测试档案", {})
     row["ledger"] = ledger
@@ -75,6 +135,7 @@ def project_row(root: Path, number: str, registry: dict, *, index=None) -> dict:
             if origin:
                 row["first"] = min(row["first"], origin.replace("-", ""))
     space.classify(row, space.today())
+    timeline(row, folder, archive["旧阶段事件"])
     for p in files:
         for kind in ("需求工作台", "测试计划", "测试执行看板", "TAPD任务", "测试用例", "阶段记录"):
             if kind in p.stem and p.suffix in {".md", ".html", ".xlsx"}:
@@ -119,7 +180,7 @@ def portfolio(root: Path, db: Path, *, index=None) -> list[dict]:
             and p.resolve().is_relative_to(root.resolve())
         ):
             numbers.add(match.group(1))
-    for folder in (root / "需求").glob("[0-9][0-9][0-9][0-9]/*_*"):
+    for folder in space.folders(root):
         number = folder.name.split("_")[0]
         if folder.is_dir() and re.fullmatch("[0-9]+", number) and folder.resolve().is_relative_to(root.resolve()):
             numbers.add(number)
@@ -143,15 +204,66 @@ def portfolio(root: Path, db: Path, *, index=None) -> list[dict]:
                 questions=[],
                 links={},
                 estimate="",
+                knowledge={"状态": "待确认", "问题": "档案归属或内容需核实", "候选": []},
             )
             space.classify(row, space.today())
+            row.update(
+                origin="",
+                target="",
+                done="",
+                firstRelease="",
+                releases=[],
+                activity=[],
+                periods=[],
+                unassigned=True,
+                carry=False,
+            )
+        row["review"] = row["group"] == "需核实" or row.get("undated", False)
         rows.append(row)
     rank = ["需核实", "优先测试", "等待", "进度待核", "暂停", "历史"]
     return sorted(rows, key=lambda row: (rank.index(row["group"]), -int(row["date"])))
 
 
+def iteration_knowledge_report(rows, key):
+    """按最近排期归类，保留往期积压和未知归属。"""
+    buckets = {"知识待办": [], "往期知识积压": [], "未来知识排期": [], "知识归属待核实": []}
+    seen = set()
+    for row in rows:
+        state = row.get("knowledge", {})
+        if (
+            row["id"] in seen
+            or state.get("状态")
+            not in (
+                "待确认",
+                "待更新",
+                "待整理",
+                "历史待补漏",
+                "已整理",
+                "待审核",
+                "已审核待入库",
+                "写入前失败",
+                "已发起写入",
+                "结果未知",
+                "待核验",
+            )
+            and not state.get("待办动作")
+        ):
+            continue
+        seen.add(row["id"])
+        target = row.get("target") or row.get("origin") or ""
+        if row.get("unassigned") or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", target):
+            bucket = "知识归属待核实"
+        else:
+            bucket = "知识待办" if target == key else "往期知识积压" if target < key else "未来知识排期"
+        buckets[bucket].append(
+            dict(编号=row["id"], 状态=state.get("状态", "待确认"), 排期=target, 动作=state.get("待办动作", []))
+        )
+    return buckets
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--report", help="按需输出迭代摘要，本期、下期或 YYYY-MM-DD")
     parser.add_argument("--find", help="按需求 ID 或名称检索索引")
     parser.add_argument("--reuse", help="从已归档个人备份查找数据和操作方法，不写入看板")
     parser.add_argument("--check", action="store_true", help="只读检查个人工作台和当前指纹，检查发现异常返回 1")
@@ -160,9 +272,39 @@ def main() -> None:
     args = parser.parse_args()
     if args.recover and not args.refresh:
         parser.error("--recover 需要 --refresh")
-    if sum(bool(v) for v in (args.check, args.refresh, args.find, args.reuse)) > 1:
+    if sum(bool(v) for v in (args.check, args.refresh, args.find, args.reuse, args.report)) > 1:
         parser.error("查询、检查、刷新不可同时使用")
     root = ROOT / "workspace"
+    if args.report:
+        key = str(space.iteration(args.report))
+        rows = portfolio(root, root.parent / "data/private/case_registry.sqlite3")
+        print(
+            json.dumps(
+                dict(
+                    迭代起点=key,
+                    迭代结束=str(space.period(space.iteration(key))[1]),
+                    结转=(
+                        [r["id"] for r in rows if r["carry"] and key == r["iteration"][:10]]
+                        if key == str(space.iteration())
+                        else "历史结转未快照"
+                    ),
+                    归属待核实=[dict(编号=r["id"], 原因=r["warning"]) for r in rows if r.get("unassigned")],
+                    需核实=[r["id"] for r in rows if (key in r["periods"] or r.get("unassigned")) and r["review"]],
+                    首次发布=[r["id"] for r in rows if r["firstRelease"] == key],
+                    新增=[r["id"] for r in rows if r.get("origin") == key],
+                    发布=[r["id"] for r in rows if key in r["releases"]],
+                    需求=[
+                        dict(编号=r["id"], 名称=r["title"], 最新阶段=r["stage"], 排期=r.get("target"))
+                        for r in rows
+                        if key in r.get("periods", [])
+                    ],
+                    **iteration_knowledge_report(rows, key),
+                ),
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
     if args.check:
         status = space.publication_status(root, "个人测试工作台.html")
         print(json.dumps(status, ensure_ascii=False))

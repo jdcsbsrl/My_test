@@ -126,4 +126,6 @@ def candidate(kind):
         "exclusions": ["真实ERP"],
     }
     case["_runtime_rule_binding"] = {"source_id": "MOCK-RULES", "rule_id": kind, "revision": "1", "scenario": "正常"}
+    # Each synthetic requirement passed to the generator contains one rule.
+    case["_runtime_scenario_ids"] = ["R1"]
     return case

@@ -34,11 +34,12 @@ class CaseRegistry:
                 FOREIGN KEY(case_id, version) REFERENCES cases(case_id, version))""")
 
     @staticmethod
-    def script_digest(script_id: str) -> str:
+    def script_digest(script_id: str, *, root: Path | None = None) -> str:
         if not script_id:
             return ""
-        path = (project_root() / script_id.split("::", 1)[0]).resolve()
-        allowed = (project_root() / "modules/auto_test/tests").resolve()
+        root = root or project_root()
+        path = (root / script_id.split("::", 1)[0]).resolve()
+        allowed = (root / "modules/auto_test/tests").resolve()
         if not path.is_relative_to(allowed) or not path.is_file() or path.suffix != ".py":
             return ""
         return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -125,7 +126,8 @@ class CaseRegistry:
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             match = db.execute(
-                "SELECT case_id,version,script_id FROM cases WHERE requirement_id=? AND fingerprint=? AND active=1",
+                "SELECT case_id,version,script_id,content FROM cases "
+                "WHERE requirement_id=? AND fingerprint=? AND active=1",
                 (requirement_id, digest),
             ).fetchone()
             snapshot = (
@@ -137,9 +139,17 @@ class CaseRegistry:
                 else None
             )
             script_unchanged = not script_id or (snapshot and snapshot[0] == self.script_digest(script_id))
+            # An explicit, audited update may migrate a pre-quality-contract case.
+            # Keep the old version and its executions intact.
+            quality_migration = (
+                match
+                and case_id == match["case_id"]
+                and not isinstance(json.loads(match["content"]).get("_runtime_quality"), dict)
+            )
             if (
                 match
                 and script_unchanged
+                and not quality_migration
                 and (
                     not case_id or (case_id == match["case_id"] and (not script_id or script_id == match["script_id"]))
                 )
