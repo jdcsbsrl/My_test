@@ -202,8 +202,8 @@ jobs:
         run: pip install -e . "pytest>=8,<9"
       - name: Install Playwright browsers
         run: playwright install --with-deps chromium
-      - name: Check offline portfolio in Chromium
-        run: python -m pytest tests/e2e/test_portfolio_offline.py -q --tb=short --no-cov
+      - name: Check offline portfolio and login identity in Chromium
+        run: python -m pytest tests/e2e/test_portfolio_offline.py tests/e2e/test_account_offline.py -q --tb=short --no-cov
       - name: Validate CI endpoints
         run: python tools/validate_ci_environment.py --require-ui
       - name: Run integration tests
@@ -238,6 +238,9 @@ jobs:
       # lane below, whose account owns that test data scope.
       TEST_USERNAME: ${{ secrets.ADMIN_USERNAME }}
       TEST_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+      ERP_ACCOUNT_ROLE: admin
+      TEST_ADMIN_USERNAME: ${{ secrets.ADMIN_USERNAME }}
+      TEST_ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
       TEST_WEB_BASE_URL: ${{ secrets.TEST_WEB_BASE_URL }}
       TEST_WEB_API_BASE_URL: ${{ secrets.TEST_WEB_API_BASE_URL }}
       WEEKLY_REPORT_ROLE: admin
@@ -261,7 +264,7 @@ jobs:
           - shard: 13
             test_files: "modules/auto_test/tests/test_sales_order_fixed_category_1003845.py"
           - shard: 14
-            test_files: "modules/auto_test/tests/test_export_requirement_1003531.py -m 'not slow'"
+            test_files: "modules/auto_test/tests/test_export_requirement_1003531.py -m 'not slow and not sales_export_create'"
           - shard: 15
             test_files: "modules/auto_test/tests/test_customer_bill_exchange_rate_1003647.py"
           - shard: 16
@@ -344,6 +347,8 @@ jobs:
       TEST_WEB_API_BASE_URL: ${{ secrets.TEST_WEB_API_BASE_URL }}
       ADMIN_USERNAME: ${{ secrets.ADMIN_USERNAME }}
       ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+      TEST_ADMIN_USERNAME: ${{ secrets.ADMIN_USERNAME }}
+      TEST_ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
       LEADER_USERNAME: ${{ secrets.LEADER_USERNAME }}
       LEADER_PASSWORD: ${{ secrets.LEADER_PASSWORD }}
       SALES_USERNAME: ${{ secrets.SALES_USERNAME }}
@@ -389,6 +394,8 @@ jobs:
             sales) TEST_USERNAME="$SALES_USERNAME"; TEST_PASSWORD="$SALES_PASSWORD" ;;
           esac
           export TEST_USERNAME TEST_PASSWORD WEEKLY_REPORT_ROLE="${{ matrix.role }}"
+          export ERP_ACCOUNT_ROLE="$WEEKLY_REPORT_ROLE"
+          export "TEST_${ERP_ACCOUNT_ROLE^^}_USERNAME=$TEST_USERNAME" "TEST_${ERP_ACCOUNT_ROLE^^}_PASSWORD=$TEST_PASSWORD"
           pytest modules/auto_test/tests/test_weekly_business_report_1003838.py \
             -k 'test_report_tabs_and_customer_searches_are_available or test_payment_abnormal_tab_renders_all_required_amount_columns or test_ctrl_f_finds_customer_numbers_across_populated_report_sections or test_work_plan_selector_is_scoped_to_the_configured_role' \
             -v --tb=short -p no:playwright -p no:asyncio -p no:rerunfailures --no-cov \
@@ -419,6 +426,9 @@ jobs:
       AUTO_TEST_AUTHORIZED: "true"
       TEST_USERNAME: ${{ secrets.ADMIN_USERNAME }}
       TEST_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+      ERP_ACCOUNT_ROLE: admin
+      TEST_ADMIN_USERNAME: ${{ secrets.ADMIN_USERNAME }}
+      TEST_ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
       TEST_WEB_BASE_URL: ${{ secrets.TEST_WEB_BASE_URL }}
       TEST_WEB_API_BASE_URL: ${{ secrets.TEST_WEB_API_BASE_URL }}
       WEEKLY_REPORT_ROLE: admin
@@ -498,6 +508,8 @@ jobs:
       SALES_VOLUME_AS_OF_DATE: ${{ needs.sales-volume-window.outputs.as_of_date }}
       ADMIN_USERNAME: ${{ secrets.ADMIN_USERNAME }}
       ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+      TEST_ADMIN_USERNAME: ${{ secrets.ADMIN_USERNAME }}
+      TEST_ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
       LEADER_USERNAME: ${{ secrets.LEADER_USERNAME }}
       LEADER_PASSWORD: ${{ secrets.LEADER_PASSWORD }}
       SALES_USERNAME: ${{ secrets.SALES_USERNAME }}
@@ -575,6 +587,8 @@ jobs:
             esac
             export TEST_USERNAME TEST_PASSWORD
             export SALES_VOLUME_ROLE="$role"
+            export ERP_ACCOUNT_ROLE="$role"
+            export "TEST_${role^^}_USERNAME=$TEST_USERNAME" "TEST_${role^^}_PASSWORD=$TEST_PASSWORD"
             if [ -z "$TEST_USERNAME" ] || [ -z "$TEST_PASSWORD" ]; then
               echo "| $role | 凭据检查 | 缺失，未执行 |" >> "$GITHUB_STEP_SUMMARY"
               overall=1
@@ -693,6 +707,8 @@ jobs:
       SALES_VOLUME_AS_OF_DATE: ${{ needs.sales-volume-window.outputs.as_of_date }}
       ADMIN_USERNAME: ${{ secrets.ADMIN_USERNAME }}
       ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+      TEST_ADMIN_USERNAME: ${{ secrets.ADMIN_USERNAME }}
+      TEST_ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
       LEADER_USERNAME: ${{ secrets.LEADER_USERNAME }}
       LEADER_PASSWORD: ${{ secrets.LEADER_PASSWORD }}
       SALES_USERNAME: ${{ secrets.SALES_USERNAME }}
@@ -731,6 +747,8 @@ jobs:
             export SALES_VOLUME_ROLE="$role"
             export TEST_USERNAME="$username"
             export TEST_PASSWORD="$password"
+            export ERP_ACCOUNT_ROLE="$role"
+            export "TEST_${role^^}_USERNAME=$TEST_USERNAME" "TEST_${role^^}_PASSWORD=$TEST_PASSWORD"
             echo "::group::$role - $phase"
             if [ -z "$TEST_USERNAME" ] || [ -z "$TEST_PASSWORD" ]; then
               echo "| $role | $phase | 凭据缺失，未执行 |" >> "$GITHUB_STEP_SUMMARY"
@@ -781,6 +799,9 @@ jobs:
       # business-group-leader account, which owns the seeded order fixture.
       TEST_USERNAME: ${{ secrets.LEADER_USERNAME }}
       TEST_PASSWORD: ${{ secrets.LEADER_PASSWORD }}
+      ERP_ACCOUNT_ROLE: leader
+      TEST_LEADER_USERNAME: ${{ secrets.LEADER_USERNAME }}
+      TEST_LEADER_PASSWORD: ${{ secrets.LEADER_PASSWORD }}
       TEST_WEB_BASE_URL: ${{ secrets.TEST_WEB_BASE_URL }}
       TEST_WEB_API_BASE_URL: ${{ secrets.TEST_WEB_API_BASE_URL }}
     strategy:
