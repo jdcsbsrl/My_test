@@ -42,19 +42,6 @@ def _has_group_identity(product: Mapping[str, Any]) -> bool:
     return value is not None and value != ""
 
 
-def _same_group_identity(parent: Mapping[str, Any], child: Mapping[str, Any]) -> bool:
-    """A child may reference its enclosing group without being a nested group."""
-    first, second = parent.get("groupSkuId"), child.get("groupSkuId")
-    return (
-        isinstance(first, (str, int))
-        and not isinstance(first, bool)
-        and bool(str(first).strip())
-        and isinstance(second, (str, int))
-        and not isinstance(second, bool)
-        and str(first).strip() == str(second).strip()
-    )
-
-
 def _source_identity(value: Any) -> str | None:
     return value.strip() or None if isinstance(value, str) else None
 
@@ -80,10 +67,8 @@ def order_product_metrics(items: list[dict[str, Any]], *, require_complete: bool
                 if not isinstance(product, dict):
                     raise OrderMetricsUnavailable("INVALID_OR_NESTED_DETAIL")
                 child_detail = product.get("detail")
-                group_conflict = _has_group_identity(product) and not (
-                    bool(details) and _same_group_identity(item, product)
-                )
-                if group_conflict or (child_detail is not None and not isinstance(child_detail, list)) or child_detail:
+                # Count the returned leaf inventory SKU regardless of group metadata.
+                if (child_detail is not None and not isinstance(child_detail, list)) or child_detail:
                     raise OrderMetricsUnavailable("INVALID_OR_NESTED_DETAIL")
                 item_id = product.get("itemId")
                 if isinstance(item_id, bool) or not isinstance(item_id, (str, int)) or not str(item_id).strip():

@@ -365,6 +365,12 @@ class AuditAgent:
             self._log_audit(AuditType.SECURITY, result, {})
         return result
 
+    def audit_submission(self, content: str, path: str = "") -> AuditResult:
+        """审核待提交内容。结果不包含匹配到的凭据。"""
+        from .auditors.submission_security import SubmissionSecurityAuditor
+
+        return SubmissionSecurityAuditor().audit(content, path)
+
     # ============================================================
     # 日志管理
     # ============================================================

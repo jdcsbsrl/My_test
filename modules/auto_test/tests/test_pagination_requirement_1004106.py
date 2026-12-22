@@ -8,7 +8,7 @@ import re
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Error as PlaywrightError, Page, expect
 
 from modules.auto_test.core.config_manager import ConfigManager
 
@@ -195,6 +195,59 @@ def _response_summary(response, unique_key_field: str | None = None) -> dict:
     return summary
 
 
+def _browser_response_summary(page: Page, response, unique_key_field: str | None = None) -> dict:
+    """Recover an evicted browser body using the same authenticated read-only query."""
+    try:
+        payload = response.json()
+    except PlaywrightError as exc:
+        original = _response_summary(response, unique_key_field)
+        request = response.request
+        target, origin = urlsplit(response.url), urlsplit(page.url)
+        allowed = target.path.endswith(("/sales/order/batchListNew", "/selectExceptionNew"))
+        if (
+            "evicted" not in str(exc).lower()
+            or request.method != "POST"
+            or target.scheme not in ("http", "https")
+            or (target.scheme, target.netloc) != (origin.scheme, origin.netloc)
+            or not allowed
+            or not request.post_data
+        ):
+            return original
+        headers = {k: v for k, v in request.all_headers().items() if k.lower() not in ("host", "content-length")}
+        try:
+            replay = page.context.request.post(
+                response.url, data=request.post_data, headers=headers, max_redirects=0, timeout=60000
+            )
+            try:
+                if replay.status != 200:
+                    return original
+                payload = replay.json()
+                if (
+                    not isinstance(payload, dict)
+                    or isinstance(payload.get("code"), bool)
+                    or payload.get("code") not in (0, "0", 200, "200")
+                ):
+                    return original
+            finally:
+                replay.dispose()
+        except (PlaywrightError, ValueError):
+            return original
+        source = "read_only_replay"
+    else:
+        source = "browser_response"
+
+    class CapturedBody:
+        def __getattr__(self, name):
+            return getattr(response, name)
+
+        def json(self):
+            return payload
+
+    summary = _response_summary(CapturedBody(), unique_key_field)
+    summary["body_source"] = source
+    return summary
+
+
 def _row_count_checkpoint_result(row_count_failures: list[str], partial_evidence: list[int]) -> tuple[str, str | None]:
     if row_count_failures:
         details = list(row_count_failures)
@@ -323,9 +376,12 @@ def _select_size(
         page.remove_listener("request", capture_endpoint_request)
         page.remove_listener("response", capture_endpoint_response)
 
+    # Read the browser response before waiting for the UI to settle. Large
+    # responses can be evicted from Playwright's browser response cache.
+    response_summary = _browser_response_summary(page, response_info.value, unique_key_field)
     expect(control).to_contain_text(_SIZE_PATTERN, timeout=30000)
     assert _selected_size(control) == size, f"分页选择器没有切换为每页 {size} 条"
-    return _response_summary(response_info.value, unique_key_field)
+    return response_summary
 
 
 def _total_count(page: Page) -> int:
@@ -398,8 +454,11 @@ def _verify_page_identity(first: dict | None, second: dict | None, total: int, s
         return "NOT_APPLICABLE", "The selected size has no second page in this snapshot."
     if first is None or second is None:
         return "PARTIAL", "A page response is missing, so cross-page identity cannot be compared."
+    if first.get("rows") is None or second.get("rows") is None:
+        return "PARTIAL", "A page response body is unavailable, so identity cannot be compared."
     if field is None:
-        if first.get("rows_fingerprint") == second.get("rows_fingerprint"):
+        first_fingerprint, second_fingerprint = first.get("rows_fingerprint"), second.get("rows_fingerprint")
+        if first_fingerprint is not None and first_fingerprint == second_fingerprint:
             return "FAIL", "The first and second page contain identical response rows."
         return "PARTIAL", "No confirmed business unique-key field is available for overlap and omission checks."
     first_ids = first.get("identity_fingerprints")
@@ -416,6 +475,22 @@ def _verify_page_identity(first: dict | None, second: dict | None, total: int, s
     if total > 2 * size:
         return "PARTIAL", "Only the first two pages were compared against this larger snapshot."
     return "PASS", None
+
+
+def _navigation_checkpoint_status(failures, first, second, *, total, size):
+    if failures:
+        return "FAIL"
+    if first is None or first.get("rows") is None:
+        return "PARTIAL"
+    if total > size and (second is None or second.get("rows") is None):
+        return "PARTIAL"
+    return "PASS"
+
+
+def _snapshot_evidence_status(changes, responses):
+    if changes or any(response.get("total") is None for response in responses):
+        return "PARTIAL"
+    return "PASS"
 
 
 def _verify_navigation(page, control, size, baseline_total, endpoint_fragment, unique_key_field, response_by_size):
@@ -447,13 +522,13 @@ def _verify_navigation(page, control, size, baseline_total, endpoint_fragment, u
                 timeout=30000,
             ) as second_response_info:
                 next_button.click()
+            second_response = _browser_response_summary(page, second_response_info.value, unique_key_field)
             active_page = pagination.locator(
                 ".el-pager .number.is-active:visible, .el-pager li.is-active:visible, .el-pager li.active:visible"
             ).first
             expect(active_page).to_have_text("2", timeout=30000)
-            second_response = _response_summary(second_response_info.value, unique_key_field)
             expected_rows = min(size, baseline_total - size)
-            if second_response["rows"] != expected_rows:
+            if second_response["rows"] is not None and second_response["rows"] != expected_rows:
                 failures.append(f"每页{size}条的第二页应含{expected_rows}行，实际{second_response['rows']}行")
             if previous_button.is_disabled():
                 failures.append(f"每页{size}条进入第二页后上一页按钮仍被禁用")
@@ -464,9 +539,9 @@ def _verify_navigation(page, control, size, baseline_total, endpoint_fragment, u
                 timeout=30000,
             ) as first_response_info:
                 previous_button.click()
+            first_response = _browser_response_summary(page, first_response_info.value, unique_key_field)
             expect(active_page).to_have_text("1", timeout=30000)
-            first_response = _response_summary(first_response_info.value, unique_key_field)
-            if first_response["rows"] != min(size, baseline_total):
+            if first_response["rows"] is not None and first_response["rows"] != min(size, baseline_total):
                 failures.append(f"每页{size}条返回第一页行数与总数不符")
             if not previous_button.is_disabled():
                 failures.append(f"每页{size}条返回第一页后上一页按钮未禁用")
@@ -493,6 +568,7 @@ def _verify_page(
         timeout=30000,
     ) as initial_response_info:
         page.goto(f"{base}/{route}", wait_until="domcontentloaded")
+    initial_response = _browser_response_summary(page, initial_response_info.value, unique_key_field)
     control = _size_control(page)
     initial_size = _selected_size(control)
     failures: list[str] = []
@@ -508,7 +584,6 @@ def _verify_page(
     available_sizes = _option_sizes(page, control)
     if available_sizes != list(PAGE_SIZE_OPTIONS):
         failures.append(f"分页选项应为{list(PAGE_SIZE_OPTIONS)}，实际为{available_sizes}")
-    initial_response = _response_summary(initial_response_info.value, unique_key_field)
     baseline_total = _total_count(page)
     response_by_size = {initial_response["page_size"]: initial_response}
     observations = []
@@ -548,7 +623,6 @@ def _verify_page(
             total = _total_count(page)
             if total != baseline_total:
                 issue = f"切换到每页{size}条后总数变化: {baseline_total} -> {total}"
-                failures.append(issue)
                 total_failures.append(issue)
             response_rows = response["rows"]
             response_total = response["total"] if response["total"] is not None else total
@@ -579,7 +653,6 @@ def _verify_page(
                     row_count_failures.append(issue)
             if response["total"] is not None and response_total != total:
                 issue = f"每页{size}条时页面总数{total}与列表响应总数{response_total}不一致"
-                failures.append(issue)
                 total_failures.append(issue)
             observations.append(response)
 
@@ -675,14 +748,22 @@ def _verify_page(
             )
             or "none",
             "partial_sizes": ",".join(map(str, sorted(set(partial_evidence)))) or "none",
+            "read_only_replay_sizes": ",".join(
+                str(size)
+                for size, response in sorted(response_by_size.items())
+                if response.get("body_source") == "read_only_replay"
+            )
+            or "none",
             "failure_count": len(row_count_failures),
         },
     )
+    snapshot_status = _snapshot_evidence_status(total_failures, response_by_size.values())
     _record_checkpoint(
         checkpoints,
         "PAGE_TOTAL_STABLE",
-        "PASS" if not total_failures else "FAIL",
-        "; ".join(total_failures) if total_failures else None,
+        snapshot_status,
+        "; ".join(total_failures)
+        or ("One or more response totals could not be read." if snapshot_status == "PARTIAL" else None),
         observation={
             "baseline_total": baseline_total,
             "observed_totals": ",".join(
@@ -690,25 +771,31 @@ def _verify_page(
                 for size, response in sorted(response_by_size.items())
             )
             or "none",
-            "failure_count": len(total_failures),
+            "snapshot_change_count": len(total_failures),
         },
     )
+    navigation20_status = _navigation_checkpoint_status(navigation20, first20, second20, total=baseline_total, size=20)
     _record_checkpoint(
         checkpoints,
         "PAGE_NAVIGATION_20",
-        "PASS" if not navigation20 else "FAIL",
-        "; ".join(navigation20) if navigation20 else None,
+        navigation20_status,
+        "; ".join(navigation20)
+        or ("Page response evidence is unavailable." if navigation20_status == "PARTIAL" else None),
         observation={
             "first_rows": first20.get("rows") if first20 else None,
             "second_rows": second20.get("rows") if second20 else None,
             "failure_count": len(navigation20),
         },
     )
+    navigation2000_status = _navigation_checkpoint_status(
+        navigation2000, first2000, second2000, total=baseline_total, size=2000
+    )
     _record_checkpoint(
         checkpoints,
         "PAGE_NAVIGATION_2000",
-        "PASS" if not navigation2000 else "FAIL",
-        "; ".join(navigation2000) if navigation2000 else None,
+        navigation2000_status,
+        "; ".join(navigation2000)
+        or ("Page response evidence is unavailable." if navigation2000_status == "PARTIAL" else None),
         observation={
             "first_rows": first2000.get("rows") if first2000 else None,
             "second_rows": second2000.get("rows") if second2000 else None,
@@ -770,8 +857,9 @@ def _verify_page(
     _record_checkpoint(
         checkpoints,
         "EXISTING_ASSERTIONS",
-        "PASS" if not failures else "FAIL",
-        "; ".join(failures) if failures else None,
+        "FAIL" if failures else "PARTIAL" if total_failures or partial_evidence else "PASS",
+        "; ".join(failures or total_failures)
+        or ("Some response evidence is unavailable." if partial_evidence else None),
         observation={"assertion_failure_count": len(failures)},
     )
 

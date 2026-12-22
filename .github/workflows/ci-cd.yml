@@ -149,6 +149,8 @@ jobs:
           # objects are covered by the UI matrix below and are intentionally
           # not mixed into this gate.
           pytest tests/unit/ modules/auto_test/tests/test_sales_order_sort_audit.py -v --tb=short -n auto \
+            --ignore=tests/unit/test_inventory_sync_calculator_1004021.py \
+            --ignore=tests/unit/test_inventory_sync_order_api_1004021.py \
             --alluredir .runtime/reports/allure-results \
             --cov=modules/auto_test/core \
             --cov=modules/auto_test/api \
@@ -817,8 +819,6 @@ jobs:
             test_files: "modules/auto_test/tests/test_inventory_sku_system.py -k \"TestInventorySKUPageSize or TestInventorySKUExport\""
           - shard: 9
             test_files: "modules/auto_test/tests/test_inventory_sku_system.py -k \"TestInventorySKUExportFields or TestInventorySKUIntegration\""
-          - shard: 10
-            test_files: "modules/auto_test/tests/test_inventory_sync_requirement_1004021.py"
       fail-fast: false
       # All shards share the group-leader account and backend data scope;
       # serialize them so one shard cannot invalidate another's session.
@@ -854,15 +854,6 @@ jobs:
           mkdir -p .runtime/reports/allure-results
           python -c "import allure_pytest; print('allure-pytest loaded:', allure_pytest.__file__)"
           pytest ${{ matrix.test_files }} -v --tb=short -p no:playwright -p no:asyncio -p no:rerunfailures --no-cov --alluredir .runtime/reports/allure-results
-      - name: Run inventory sync 1004021 order matrix preflight
-        if: ${{ always() && matrix.shard == 10 && !cancelled() }}
-        env:
-          INVENTORY_SYNC_ORDER_NUMBERS: ${{ secrets.INVENTORY_SYNC_ORDER_NUMBERS }}
-        run: |
-          test -n "$INVENTORY_SYNC_ORDER_NUMBERS" || { echo '缺少 INVENTORY_SYNC_ORDER_NUMBERS secret'; exit 1; }
-          pytest modules/auto_test/tests/test_inventory_sync_order_matrix_1004021.py \
-            -v --tb=short -p no:playwright -p no:asyncio -p no:rerunfailures \
-            --no-cov --alluredir .runtime/reports/allure-results
       - name: Check sales order delivery status filters (group leader)
         if: matrix.shard == 5 && success()
         run: python -m modules.auto_test delivery-status-regression --env test --execute --page-size 500 --max-pages 100

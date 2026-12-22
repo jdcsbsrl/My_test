@@ -46,8 +46,10 @@ def test_local(execution_checkpoints, record_property):
             "fixedClassId": [{"selectType": "52", "selectFlag": "1"}],
             "salesOrderQueryClassDto": quote(json.dumps([{"selectType": "52", "selectFlag": "1"}]), safe="")},
             headers={}, method="POST"))
+    browser.request.url = browser.url
+    browser.request.response = lambda: browser
     page = Mock()
-    page.expect_response.side_effect = [nullcontext(SimpleNamespace(value=browser)), PermissionError("denied")]
+    page.expect_request.side_effect = [nullcontext(SimpleNamespace(value=browser.request)), PermissionError("denied")]
     orders = Mock(status=200)
     orders.json.return_value = {"code": 200, "data": {"rows": [{"orderNo": "A"}], "total": 1}}
     items = Mock(status=200)

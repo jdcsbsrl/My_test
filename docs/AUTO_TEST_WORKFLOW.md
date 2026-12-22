@@ -12,7 +12,7 @@ authority: 专项规范
 
 需求 1003845 的多产品种类请求为 28，按种类数达到阈值核验。多产品种类数量请求为 35，按最终库存 SKU 去重种类数与阈值精确相等核验。组合商品展开子 SKU，组合外壳不重复计数。该口径由用户确认，TEST 管理员对 2、3、4 个种类各抽查 20 条订单。独立全集和其他角色范围仍需单独验证。
 
-组合子项的 groupSkuId 与父项一致时作为组合归属处理，子项仍须具有有效 SKU 且无进一步明细。身份冲突、缺少可核实父项或多层明细继续保留证据不足。TEST 补查 5、6 个种类，分别有 20、19 条通过严格解析，6 个种类另有 1 条明细身份待核实。
+按用户确认的口径，组合展开后按子项 itemId 去重计算库存 SKU 种类数。子项 groupSkuId 与外层不同不影响数量核验。子项仍须具有有效 SKU、合法数量且无进一步明细。缺少组合明细或存在多层明细时保留证据不足。此前 TEST 抽查发现的组合标识差异已按该口径处理。
 
 ## 销售订单异步导出授权
 
@@ -407,11 +407,11 @@ Playwright 无法解析大页响应但页面仍有可见行时，行数检查点
 
 ## 库存同步未发货订单口径（需求 1004021）
 
-`modules/auto_test/core/inventory_sync_calculator.py` 提供不依赖 ERP 响应的订单筛选、SKU 件数/组合套数汇总、组合瓶颈折算、公式计算和负数归零断言。单元测试位于 `tests/unit/test_inventory_sync_calculator_1004021.py` 和 `tests/unit/test_inventory_sync_order_api_1004021.py`，随常规 `unit-tests` CI 执行。
+`modules/auto_test/core/inventory_sync_calculator.py` 提供不依赖 ERP 响应的订单筛选、SKU 件数/组合套数汇总、组合瓶颈折算、公式计算和负数归零断言。单元测试位于 `tests/unit/test_inventory_sync_calculator_1004021.py` 和 `tests/unit/test_inventory_sync_order_api_1004021.py`，按用户要求暂不纳入 CI 回归，本地保留。
 
-`modules/auto_test/tests/test_inventory_sync_requirement_1004021.py` 使用组长账号，只读取规则 `1113新增规则`，检查两个选项、问号注释和互斥行为。切换选项只发生在未保存的编辑弹窗内，测试结束点击取消。该用例接入组长库存 CI shard 10。
+`modules/auto_test/tests/test_inventory_sync_requirement_1004021.py` 使用组长账号，只读取规则 `1113新增规则`，检查两个选项、问号注释和互斥行为。切换选项只发生在未保存的编辑弹窗内，测试结束点击取消。按用户要求暂停 CI 回归，保留本地入口。
 
-`modules/auto_test/tests/test_inventory_sync_order_matrix_1004021.py` 原设计为只读查询订单和订单明细，检查状态码 0（待处理）、2（配货中）、5（待付款）、8（WMS发货中）、10（WMS取消发货）、Hold、`deficitFlag` 以及两个 SKU 的口径差值。组合 SKU 父行没有 `deficitFlag` 时，适配器从组合子明细继承，并要求子明细标志一致。按当前测试规则核实目标店铺和两个目标 SKU。所有订单必须属于规则内店铺，每个状态、每种待付款标志和 Hold 都要同时覆盖两种 SKU。手动运行前设置 `INVENTORY_SYNC_ORDER_NUMBERS`，值为逗号分隔的 TEST 订单号，不要添加凭证。CI run 459834 的预置订单集缺少状态 2 且覆盖目标 SKU 的非 Hold 订单；按用户要求，该矩阵用例当前标记为跳过。该用例仍为 P0，依项目规则跳过会使验证状态不完整并以退出码 2 阻断，不能记作通过。恢复执行前需补齐状态 2 的目标订单样本并移除跳过标记。样本不完整或包含规则范围外店铺时，未跳过状态下仍须失败并明确标记 TEST 数据配置问题，不把缺样本判为通过。
+`modules/auto_test/tests/test_inventory_sync_order_matrix_1004021.py` 原设计为只读查询订单和订单明细，检查状态码 0（待处理）、2（配货中）、5（待付款）、8（WMS发货中）、10（WMS取消发货）、Hold、`deficitFlag` 以及两个 SKU 的口径差值。组合 SKU 父行没有 `deficitFlag` 时，适配器从组合子明细继承，并要求子明细标志一致。按当前测试规则核实目标店铺和两个目标 SKU。所有订单必须属于规则内店铺，每个状态、每种待付款标志和 Hold 都要同时覆盖两种 SKU。手动运行前设置 `INVENTORY_SYNC_ORDER_NUMBERS`，值为逗号分隔的 TEST 订单号，不要添加凭证。CI run 459834 的预置订单集缺少状态 2 且覆盖目标 SKU 的非 Hold 订单；按用户要求，该矩阵用例当前标记为跳过。CI 已移除该预检步骤及对应分片，缺少样本期间不执行该需求的回归，不能记作通过。恢复执行前需补齐状态 2 的目标订单样本并移除跳过标记。样本不完整或包含规则范围外店铺时，未跳过状态下仍须失败并明确标记 TEST 数据配置问题，不把缺样本判为通过。
 
 本地 PowerShell 自测示例：
 

@@ -142,6 +142,19 @@ def _run_quantity_filters(fixed, cases, record_property, checkpoints):
                 observed = evidence.observed_status
                 if observed == "PASS" and identity_gaps.intersection(evidence.issues):
                     observed = "PARTIAL"
+                if observed in {"PARTIAL", "DATA_NOT_READY"}:
+                    # Persist only diagnostic codes and the selected threshold.
+                    # Order identities and detail values remain outside the report.
+                    codes = [
+                        code
+                        for code in evidence.issues
+                        if isinstance(code, str)
+                        and len(code) <= 64
+                        and code.isascii()
+                        and code.replace("_", "").isalpha()
+                        and code.isupper()
+                    ]
+                    read_events.append(f"filter={kind}/{value} {observed}: {','.join(codes) or 'UNCONFIRMED'}")
                 results.append(observed)
             except FilterRequestMismatch as exc:
                 requests.append("FAIL")

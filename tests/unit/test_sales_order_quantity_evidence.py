@@ -168,19 +168,32 @@ def test_group_children_with_matching_parent_identity_are_inventory_skus():
 @pytest.mark.parametrize(
     "parent,child_group,detail",
     [
-        ("G", "OTHER", []),
-        (None, "G", []),
         ("G", "G", [{"itemId": "B", "quantity": 1}]),
         ("G", "G", "invalid"),
-        ("G", True, []),
     ],
 )
-def test_group_child_identity_conflicts_and_nested_details_remain_unverified(parent, child_group, detail):
+def test_nested_or_invalid_child_details_remain_unverified(parent, child_group, detail):
     items = [
         {"groupSkuId": parent, "detail": [{"groupSkuId": child_group, "itemId": "A", "quantity": 1, "detail": detail}]}
     ]
     with pytest.raises(OrderMetricsUnavailable):
         order_product_metrics(items, require_complete=True)
+
+
+@pytest.mark.parametrize("parent,child_group", [("G", "OTHER"), (None, "G"), ("G", True)])
+def test_leaf_sku_count_ignores_group_metadata(parent, child_group):
+    items = [
+        {
+            "groupSkuId": parent,
+            "detail": [
+                {"groupSkuId": child_group, "itemId": "A", "quantity": 2, "detail": []},
+                {"groupSkuId": "OTHER", "itemId": "B", "quantity": 1},
+                {"itemId": "A", "quantity": 1},
+            ],
+        }
+    ]
+    assert order_product_metrics(items, require_complete=True) == OrderProductMetrics(2, 4)
+    assert QuantityFilter("35", 2).matches(order_product_metrics(items, require_complete=True))
 
 
 @pytest.mark.parametrize(
@@ -470,13 +483,17 @@ def test_page_adapter_never_queries_details_for_missing_or_duplicate_ids(rows, e
     browser.status = 200
     browser.url = "https://offline.invalid/oms-admin/sales/order/batchListNew"
     conditions = [{"selectType": "52", "selectFlag": "3"}]
-    browser.request.post_data_json = {
+    request = browser.request
+    request.url = browser.url
+    request.method = "POST"
+    request.response.return_value = browser
+    request.post_data_json = {
         "fixedClassId": conditions,
         "salesOrderQueryClassDto": quote(json.dumps(conditions), safe=""),
     }
     browser.request.headers = {}
     page = Mock()
-    page.expect_response.return_value = nullcontext(SimpleNamespace(value=browser))
+    page.expect_request.return_value = nullcontext(SimpleNamespace(value=request))
     replay = Mock(status=200)
     replay.json.return_value = {"code": 200, "data": {"rows": rows, "total": len(rows)}}
     page.context.request.post.side_effect = [replay, Mock(status=200)]
@@ -528,8 +545,8 @@ def test_review_candidate_proof(independent, complete, source, result_source):
 @pytest.mark.parametrize(
     "items,valid",
     [
-        pytest.param([{"detail": [{"groupSkuId": "inner", "detail": [], **product("outer", 3)}]}], False, id="F09"),
-        pytest.param([{"detail": [{"groupSkuId": "inner", **product("outer", 3)}]}], False, id="F10"),
+        pytest.param([{"detail": [{"groupSkuId": "inner", "detail": [], **product("outer", 3)}]}], True, id="F09"),
+        pytest.param([{"detail": [{"groupSkuId": "inner", **product("outer", 3)}]}], True, id="F10"),
         pytest.param([{"detail": [{**product("outer", 3), "detail": ""}]}], False, id="F11"),
         pytest.param([{"detail": [{"detail": [product()], **product("outer", 3)}]}], False, id="F12"),
         pytest.param([{"groupSkuId": "G", "detail": [product("A", 2), product("B", 1)]}], True, id="F14"),
@@ -548,7 +565,7 @@ def test_review_complete_inventory_details(items, valid):
 
 
 def test_review_invalid_candidate_group_and_confirmed_failure():
-    invalid = [{"detail": [{"groupSkuId": "G", **product("A", 3)}]}]
+    invalid = [{"detail": [{"groupSkuId": "G", "detail": [product("B")], **product("A", 3)}]}]
     result = assess([page(1, ["A"], 1)], {"A": [product(quantity=3)]}, **comparable({"B": invalid}))
     assert result.completeness == "UNCONFIRMED" and result.missing_orders is None
     assert "CANDIDATE_DETAILS_INCOMPLETE" in result.issues  # F13
@@ -657,6 +674,24 @@ def test_review_mixed_sample_coverage():
     assert checkpoints["RETURNED_ORDERS"] == "PARTIAL"  # F23
 
 
+def test_ui_partial_checkpoint_retains_only_safe_diagnostic_codes(monkeypatch):
+    fixed = SyntheticFixed([("35", "6", [6])])
+    evidence = SimpleNamespace(
+        status="PARTIAL",
+        observed_status="PARTIAL",
+        completeness="UNCONFIRMED",
+        issues=("INVALID_OR_NESTED_DETAIL", "ORDER_DETAILS_INCOMPLETE", "private value!"),
+    )
+    monkeypatch.setattr(ui, "_check_response_data", lambda *args: evidence)
+    recorder = Mock()
+    ui._run_quantity_filters(fixed, filter_cases("35", [6]), lambda *args: None, recorder)
+
+    returned = next(call for call in recorder.record.call_args_list if call.args[0] == "RETURNED_ORDERS")
+    assert returned.args[1] == "PARTIAL"
+    assert "INVALID_OR_NESTED_DETAIL" in returned.kwargs["reason"]
+    assert "private value" not in returned.kwargs["reason"]
+
+
 def test_review_confirmed_request_types():
     for kind, value, quantity in [("50", 1, 1), ("51", 1, 2), ("52", 1, 1), ("multi_kind", 2, 2)]:
         code = "28" if kind == "multi_kind" else kind
@@ -715,6 +750,7 @@ def test_review_page_captures_wrong_request_without_replaying(submitted):
     browser.status = 200
     browser.url = "https://offline.invalid/oms-admin/sales/order/batchListNew"
     browser.request.method = "POST"
+    browser.request.url = browser.url
     conditions = [{"selectType": submitted, "selectFlag": "2"}]
     browser.request.post_data_json = {
         "fixedClassId": conditions,
@@ -723,13 +759,52 @@ def test_review_page_captures_wrong_request_without_replaying(submitted):
     page_mock = Mock()
 
     def capture(predicate, **kwargs):
-        assert predicate(browser)
-        return nullcontext(SimpleNamespace(value=browser))
+        assert predicate(browser.request)
+        return nullcontext(SimpleNamespace(value=browser.request))
 
-    page_mock.expect_response.side_effect = capture
+    page_mock.expect_request.side_effect = capture
     adapter = SalesOrderFixedCategoryPage(page_mock, "https://erptest.dayoneerp.com/oms-ui")
     with pytest.raises(ui.FilterRequestMismatch, match="actual="):
         adapter.search_responses("28", "2")
+    page_mock.context.request.post.assert_not_called()
+
+
+def test_page_ignores_response_for_request_started_before_search():
+    conditions = [{"selectType": "35", "selectFlag": "6"}]
+    payload = {"fixedClassId": conditions, "salesOrderQueryClassDto": quote(json.dumps(conditions), safe="")}
+    request = Mock(url="https://offline.invalid/oms-admin/sales/order/batchListNew", method="POST")
+    request.post_data_json = payload
+    request.headers = {}
+    response = Mock(status=200)
+    request.response.return_value = response
+    page_mock = Mock()
+    page_mock.expect_request.return_value = nullcontext(SimpleNamespace(value=request))
+    replay = Mock(status=200)
+    replay.json.return_value = {"code": 200, "data": {"rows": [], "total": 0}}
+    page_mock.context.request.post.return_value = replay
+    adapter = SalesOrderFixedCategoryPage(page_mock, "https://erptest.dayoneerp.com/oms-ui")
+    adapter.search_button = lambda: Mock()
+    order_response, _ = adapter.search_responses("35", "6")
+    assert order_response.request_payload == payload
+    request.response.assert_called_once_with()
+    page_mock.expect_response.assert_not_called()
+    assert page_mock.context.request.post.call_args.kwargs["data"] == payload
+
+
+def test_page_rejects_search_without_response():
+    conditions = [{"selectType": "35", "selectFlag": "6"}]
+    request = Mock()
+    request.post_data_json = {
+        "fixedClassId": conditions,
+        "salesOrderQueryClassDto": quote(json.dumps(conditions), safe=""),
+    }
+    request.response.return_value = None
+    page_mock = Mock()
+    page_mock.expect_request.return_value = nullcontext(SimpleNamespace(value=request))
+    adapter = SalesOrderFixedCategoryPage(page_mock, "https://erptest.dayoneerp.com/oms-ui")
+    adapter.search_button = lambda: Mock()
+    with pytest.raises(OSError, match="未获得响应"):
+        adapter.search_responses("35", "6")
     page_mock.context.request.post.assert_not_called()
 
 

@@ -167,29 +167,32 @@ class SalesOrderFixedCategoryPage:
         return listbox.locator(".el-select-dropdown__item")
 
     def search_responses(self, select_type: str | None, select_flag: str | None = None):
-        def is_expected_search(response) -> bool:
-            # Capture the actual request even when its filter parameters are wrong.
-            return "/sales/order/batchListNew" in response.url and response.request.method == "POST"
+        def is_search_request(request) -> bool:
+            # Observe requests started by this action. An older in-flight response
+            # may arrive after the click and must not be associated with it.
+            # Do not filter by parameters here: incorrect submissions must fail.
+            return "/sales/order/batchListNew" in request.url and request.method == "POST"
 
-        with self.page.expect_response(
-            is_expected_search,
+        with self.page.expect_request(
+            is_search_request,
             timeout=60000,
-        ) as order_event:
+        ) as request_event:
             self.search_button().click()
-        browser_response = order_event.value
+        search_request = request_event.value
+        try:
+            request_payload = search_request.post_data_json
+        except PlaywrightError as exc:
+            raise ResponseShapeError("订单搜索请求无法解析") from exc
+        verify_filter_request(request_payload, select_type, select_flag)
+        browser_response = search_request.response()
+        if browser_response is None:
+            raise OSError("订单搜索请求未获得响应")
         if browser_response.status in (401, 403):
             raise PermissionError("订单搜索权限不足")
         if browser_response.status != 200:
             raise OSError(f"订单搜索HTTP状态异常: {browser_response.status}")
-        try:
-            request_payload = browser_response.request.post_data_json
-        except PlaywrightError as exc:
-            raise ResponseShapeError("订单搜索请求无法解析") from exc
-        verify_filter_request(request_payload, select_type, select_flag)
         request_headers = {
-            key: value
-            for key, value in browser_response.request.headers.items()
-            if key.lower() not in {"content-length", "host"}
+            key: value for key, value in search_request.headers.items() if key.lower() not in {"content-length", "host"}
         }
         # A large browser response can be evicted from Playwright's inspector
         # cache before the assertion reads it. Replay this read-only query via
