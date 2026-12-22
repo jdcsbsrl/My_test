@@ -1,0 +1,17 @@
+# 只声明角色和兼容名称。首选前缀为环境名加规范角色名。
+defaults:
+  test: admin
+  uat: admin
+roles:
+  admin: []
+  leader: [team_leader, manager]
+  member: [sales]
+  assistant: []
+  procurement: []
+
+display_names:
+  admin: 管理员
+  leader: 组长
+  member: 组员
+  assistant: 助理
+  procurement: 采购员

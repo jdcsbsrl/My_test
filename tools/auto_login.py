@@ -9,7 +9,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 # 添加项目根目录到 Python 路径
 project_root = Path(__file__).parent.parent
-sys.path.insert(0, str(project_root / "modules" / "auto_test"))
+sys.path.insert(0, str(project_root))
 
 from modules.auto_test.core.config_manager import ConfigManager, get_config, validate_environment
 from modules.auto_test.core.login_service import get_login_service
@@ -37,7 +37,7 @@ def _summarize_env_vars(values: Mapping[object, object]) -> dict[str, dict[str, 
     return {str(key): _safe_var_metadata(value) for key, value in values.items()}
 
 
-def login_to_env(env: str, force: bool = False, method: str = "api") -> dict:
+def login_to_env(env: str, force: bool = False, method: str = "api", *, role=None) -> dict:
     """登录到指定环境并返回不含认证字段的最小状态。"""
     print(f"\n{'=' * 60}")
     print(f"登录 {env.upper()} 环境")
@@ -47,11 +47,11 @@ def login_to_env(env: str, force: bool = False, method: str = "api") -> dict:
         # 验证环境
         validate_environment(env)
         print("✓ 环境验证通过")
-        if method == "browser":
+        if method in ("browser", "auto"):
             from modules.auto_test.core.regression_session import regression_session
 
-            with regression_session(env, force_login=force):
-                print("✓ 浏览器会话验证通过（认证信息仅保留在当前进程）")
+            with regression_session(env, force_login=force or method == "browser", role=role):
+                print("✓ 会话验证通过（认证信息仅保留在当前进程）")
             return {"success": True, "env": env}
 
         # 重置配置
@@ -63,16 +63,33 @@ def login_to_env(env: str, force: bool = False, method: str = "api") -> dict:
 
         # Fail with a safe, actionable preflight result before making a request.
         secret_manager = get_secret_manager()
-        secret_manager.get_credentials()
-        secret_manager.get_auth_config(env=env)
+        from modules.auto_test.account_manager import resolve, api_setting, scope
+
+        hint = "请检查角色名称及角色变量是否冲突"
+        try:
+            _, name, _ = scope(env, role)
+            hint = f"{env.upper()}/{name} 请检查 USERNAME、PASSWORD 是否成对配置以及别名是否冲突"
+            secret_manager.get_credentials(role or "default", env=env)
+            prefix = resolve(env, role).prefix
+            missing = [env.upper() + "_" + k for k in ("CLIENTID", "ENCRYPT_KEY") if not api_setting(env, k)]
+            hint = "请检查 API 参数 " + "、".join(missing or ["CLIENTID", "ENCRYPT_KEY"])
+            secret_manager.get_auth_config(env=env, role=role)
+            hint = f"请启用加密并配置 {prefix}_ENCRYPTED_LOGIN_PASSWORD，可使用 --method browser 或 auto"
+            secret_manager.get_api_login_password_payload(env=env, role=role)
+        except ValueError:
+            print("✗ API 登录预检失败，未发起请求。" + hint)
+            return {"success": False, "env": env, "error": hint}
         print("✓ 登录配置预检通过")
 
         # 获取登录服务
-        login_service = get_login_service()
+        login_service = get_login_service(env, role=role)
 
         # 登录
         print("\n正在尝试登录...")
-        result = login_service.login(force=force, env=env)
+        try:
+            result = login_service.login(force=force, env=env)
+        finally:
+            login_service.close()
 
         if isinstance(result, Mapping) and result.get("success") is True:
             print("✓ 登录成功！")
@@ -111,11 +128,18 @@ def main():
     )
     parser.add_argument("--force", action="store_true", help="强制重新登录，忽略缓存的 token")
     parser.add_argument(
-        "--method", choices=("browser", "api"), default="browser", help="默认用浏览器建立会话；api需要完整加密配置"
+        "--method",
+        choices=("browser", "api", "auto"),
+        default="browser",
+        help="默认用浏览器建立会话；api需要完整加密配置",
     )
     parser.add_argument("--show-vars", action="store_true", help="显示获取到的环境变量")
 
+    from modules.auto_test.account_manager import ALIASES
+
+    parser.add_argument("--role", choices=tuple(ALIASES))
     args = parser.parse_args()
+    options = {"role": args.role} if args.role else {}
 
     print("\n🔐 ERP 自动登录工具")
     print("=" * 60)
@@ -123,10 +147,10 @@ def main():
     results = []
 
     if args.env == "all":
-        results.append(login_to_env("test", args.force, args.method))
-        results.append(login_to_env("uat", args.force, args.method))
+        results.append(login_to_env("test", args.force, args.method, **options))
+        results.append(login_to_env("uat", args.force, args.method, **options))
     else:
-        results.append(login_to_env(args.env, args.force, args.method))
+        results.append(login_to_env(args.env, args.force, args.method, **options))
 
     # 显示结果汇总
     print(f"\n{'=' * 60}")

@@ -110,7 +110,7 @@ def test_api_auth_facade_builds_headers_and_applies_defaults(monkeypatch):
     assert headers["encrypt-key"] == "encrypt-key"
     assert headers["content-type"] == "application/json;charset=UTF-8"
     assert client.default_headers == {"content_type": "application/json;charset=UTF-8", "clientid": "client-1"}
-    secrets.get_auth_config.assert_any_call(api_base_url="https://erp.test/api")
+    secrets.get_auth_config.assert_any_call(api_base_url="https://erp.test/api", env=None)
     secrets.get_auth_config.assert_any_call(api_base_url="https://erp.test/api", env="uat")
 
 
@@ -386,7 +386,7 @@ def test_api_auth_login_falls_back_when_credentials_missing(monkeypatch):
     assert client.post_calls[0]["json"] == {"password": "encrypted-password"}
 
 
-def test_api_auth_login_uses_explicit_username_and_password(monkeypatch):
+def test_api_auth_login_rejects_plain_password(monkeypatch):
     auth_config = SimpleNamespace(
         clientid="client-1",
         encrypt_key="encrypt-key",
@@ -408,9 +408,11 @@ def test_api_auth_login_uses_explicit_username_and_password(monkeypatch):
     monkeypatch.setattr("modules.auto_test.facades.api.auth_facade.attach_request_info", lambda response: None)
     client = DummyApiClient()
 
-    ApiAuthFacade(client).login(username="alice", password="plain-password")
+    import pytest
 
-    assert client.post_calls[0]["json"] == {"password": "plain-password"}
+    with pytest.raises(ValueError, match="加密载荷"):
+        ApiAuthFacade(client).login(username="alice", password="plain-password")
+    assert not client.post_calls
     secrets.get_credentials.assert_not_called()
     secrets.get_api_login_password_payload.assert_not_called()
 

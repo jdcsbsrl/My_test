@@ -33,13 +33,13 @@ class DummySecrets:
         )
         self.credentials = Credentials(username="alice", password="secret")
 
-    def get_auth_config(self, api_base_url=None, env=None):
+    def get_auth_config(self, api_base_url=None, env=None, role=None):
         return self.auth_config
 
     def get_credentials(self):
         return self.credentials
 
-    def get_api_login_password_payload(self):
+    def get_api_login_password_payload(self, *, env=None, role=None):
         return "encrypted-password"
 
 

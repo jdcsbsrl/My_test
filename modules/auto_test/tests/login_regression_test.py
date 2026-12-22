@@ -13,15 +13,14 @@ if hasattr(sys.stdout, "reconfigure"):
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from dotenv import load_dotenv
+from modules.auto_test.account_manager import load_local
 import pytest
 
 from modules.trae_test.utils.runtime_paths import runtime_dir
 
-load_dotenv()
+load_local()
 
-USERNAME = os.getenv("TEST_USERNAME")
-PASSWORD = os.getenv("TEST_PASSWORD")
+from modules.auto_test.account_manager import resolve
 
 _ENV_BASE_URLS = {
     "UAT": os.getenv("UAT_WEB_BASE_URL"),
@@ -86,10 +85,13 @@ def run_login_capture(env_name: str, ui_base_url: str) -> dict:
     print(f"\n[{env_name}] Starting login capture...")
 
     try:
+        account = resolve(env_name)
+        if not account:
+            raise ValueError("目标环境未配置账号")
         captured, response = capture_auth_login_via_browser(
             ui_base_url=ui_base_url,
-            username=USERNAME,
-            password=PASSWORD,
+            username=account.username,
+            password=account.password,
             headless=True,
             navigation_timeout_ms=90000,
             login_response_timeout_ms=90000,

@@ -14,6 +14,10 @@ from collections.abc import Iterable
 def runtime_environment(default: str = "test") -> str:
     """Return the normalized non-production runtime environment."""
 
+    from modules.auto_test.account_manager import current_context
+
+    if ctx := current_context.get():
+        return ctx.environment
     value = os.getenv("TEST_ENV", default).strip().lower()
     return value or default
 
@@ -26,12 +30,21 @@ def get_secret(
 ) -> str | None:
     """Read a secret using environment-scoped names before fallbacks.
 
-    ``name`` is treated as the canonical suffix.  For example, requesting
-    ``USERNAME`` in ``test`` checks ``TEST_USERNAME`` first, then the exact
-    name and any explicit fallbacks.  Empty values are treated as missing.
+    ERP accounts and authentication material never use unscoped fallbacks.
     """
 
     env = (environment or runtime_environment()).strip().upper()
+    from modules.auto_test.account_manager import ALIASES, credential, scoped_value, api_setting
+
+    if name in ("USERNAME", "PASSWORD"):
+        return credential(env, name)
+    if name in ("ENCRYPTED_LOGIN_PASSWORD", "TOKEN"):
+        return scoped_value(env, name)
+    if name in ("CLIENTID", "ENCRYPT_KEY"):
+        return api_setting(env, name)
+    for suffix in ("_USERNAME", "_PASSWORD"):
+        if name.endswith(suffix) and name[: -len(suffix)].lower() in ALIASES:
+            return credential(env, suffix[1:], name[: -len(suffix)])
     candidates: list[str] = []
     if env:
         candidates.append(f"{env}_{name}")

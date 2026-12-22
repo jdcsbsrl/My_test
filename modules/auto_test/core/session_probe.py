@@ -30,7 +30,11 @@ def assert_session_authenticated(
     large tables (dashboard ``queryTodoItems`` alone is often 10s+); ``batchListNew`` may exceed
     the default 30s HTTP timeout and is unsuitable for *login smoke* only.
     """
-    cfg = get_config()
+    cfg = (
+        getattr(client, "_test_erp_environment_config", None)
+        or getattr(getattr(client, "_driver", None), "_config", None)
+        or get_config()
+    )
     paths: list[str] = []
     custom = cfg.get("api.session_probe_path")
     if custom:

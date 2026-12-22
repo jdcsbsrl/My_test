@@ -8,7 +8,8 @@ logger = get_logger()
 
 
 class LoginPage(BasePage):
-    def __init__(self, page: Page, *, config=None) -> None:
+    def __init__(self, page: Page, *, config=None, role=None) -> None:
+        self._session_role = role
         super().__init__(page, config=config)
         self._username_selectors = [
             'input[placeholder="账号"]',
@@ -139,7 +140,88 @@ class LoginPage(BasePage):
         # Do not decorate this method: Allure would serialize username and
         # password as step parameters. The nested step contains no values.
         with allure.step("Perform login"):
-            return self._login_without_recording_credentials(username, password, timeout, random)
+            from modules.auto_test.account_manager import scope, resolve
+            from modules.auto_test.core.secret_provider import runtime_environment
+
+            requested = getattr(self, "_session_role", None)
+            env, role, implicit = scope(getattr(self.config, "env", None) or runtime_environment(), requested)
+            context = getattr(self.page, "context", None)
+            binding = getattr(context, "_erp_identity", None)
+            if implicit and binding is None:
+                return self._login_without_recording_credentials(username, password, timeout, random)
+            if implicit:
+                role = binding[1]
+            account = resolve(env, role)
+            if not account or (username and username != account.username):
+                raise RuntimeError("登录账号与指定角色配置不符")
+            identity = (env, role, account.username)
+            if binding is not None and identity != binding:
+                raise RuntimeError("切换角色或环境须新建浏览器上下文")
+            if context is not None:
+                context._erp_identity = identity
+            if not username:
+                # Exercise the same form validation as ordinary negative tests.
+                if self._login_without_recording_credentials(username, password, timeout, random):
+                    raise RuntimeError("空账号意外登录成功，无法确认角色身份")
+                return False
+            return self._verified_login(account.username, password, timeout, random)
+
+    def _verified_login(self, username, password, timeout, random):
+        from urllib.parse import urlsplit
+        from modules.auto_test.account_manager import verify_identity, require_identity
+
+        api = self.config.api_base_url.rstrip("/")
+        base = urlsplit(api)
+        session = {}
+        pending = []
+
+        def capture(response):
+            url = urlsplit(response.url)
+            if (url.scheme, url.netloc) != (base.scheme, base.netloc) or response.status != 200:
+                return
+            if not url.path.endswith(("/auth/login", "/getInfo")):
+                return
+            pending.append((url, response))
+
+        def consume(url, response):
+            try:
+                body = response.json()
+                if url.path.endswith("/auth/login"):
+                    data = body.get("data") or {}
+                    session.clear()
+                    session["token"] = data.get("token") or data.get("access_token")
+                    headers = response.request.all_headers()
+                    session["clientid"] = headers.get("clientid") or headers.get("client-id")
+                if "token" in session and verify_identity(body, username):
+                    session["verified"] = True
+            except RuntimeError:
+                session["mismatch"] = True
+            except (ValueError, AttributeError):
+                return
+
+        self.page.on("response", capture)
+        try:
+            success = self._login_without_recording_credentials(username, password, timeout, random)
+            for url, response in list(pending):
+                consume(url, response)
+            if session.get("mismatch"):
+                raise RuntimeError("当前会话与预期登录身份不符")
+            if not success:
+                return False
+            if not session.get("verified"):
+                if not session.get("token") or not session.get("clientid"):
+                    raise RuntimeError("登录响应缺少身份核验证据")
+                headers = {"Authorization": "Bearer " + session["token"], "clientid": session["clientid"]}
+                require_identity(
+                    lambda path: self.page.context.request.get(
+                        api + path, headers=headers, timeout=10000, max_redirects=0
+                    ),
+                    username,
+                )
+            return True
+        finally:
+            self.page.remove_listener("response", capture)
+            session.clear()
 
     def _login_without_recording_credentials(self, username: str, password: str, timeout: int, random) -> bool:
 

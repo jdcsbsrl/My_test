@@ -6,9 +6,9 @@ from typing import Any
 from urllib.parse import urlparse
 
 import yaml
-from dotenv import load_dotenv
+from modules.auto_test.account_manager import load_local
 
-load_dotenv()
+load_local()
 
 
 class EnvironmentType(Enum):
@@ -72,14 +72,21 @@ class ConfigManager:
     _instance: "ConfigManager | None" = None
 
     def __new__(cls, env: str | None = None) -> "ConfigManager":
+        from modules.auto_test.account_manager import current_config
+
+        if not env and current_config.get() is not None:
+            return current_config.get()
         target_env = str(env or os.getenv("TEST_ENV", "test")).strip().lower()
-        if cls._instance is None or cls._instance.env != target_env:
-            cls._instance = super().__new__(cls)
-            cls._instance._initialized = False
-            cls._instance._config: dict[str, Any] = {}
-            cls._instance._env_name = target_env
-            cls._instance._load_config(target_env)
-        return cls._instance
+        cached = cls._instance
+        if cached is None or cached.env != target_env:
+            candidate = super().__new__(cls)
+            candidate._initialized = False
+            candidate._config = {}
+            candidate._env_name = target_env
+            candidate._load_config(target_env)
+            cls._instance = candidate
+            return candidate
+        return cached
 
     def _load_config(self, env: str) -> None:
         self._validate_environment(env)

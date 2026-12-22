@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 AUTHORIZATION_ENV_VAR = "AUTO_TEST_AUTHORIZED"
+AUTHORIZED_VALUES = frozenset({"true", "1", "yes", "on"})
 
 
 @dataclass
@@ -17,7 +18,7 @@ class ExecutionAuthorization:
                 f"执行授权异常: 当前测试执行未经授权。\n"
                 f"根据项目规范，任何自动化测试的执行必须获得项目负责人的明确许可。\n"
                 f"如需执行测试，请联系项目负责人获取授权。\n"
-                f"授权变量 {AUTHORIZATION_ENV_VAR} 状态: 未设置或为空。"
+                f"授权变量 {AUTHORIZATION_ENV_VAR} 未设置或为空，或值不在授权白名单内。"
             )
 
 
@@ -64,7 +65,8 @@ class ExecutionAuthManager:
 
     def _check_env_authorization(self) -> None:
         auth_env = os.getenv(AUTHORIZATION_ENV_VAR, "").strip()
-        if auth_env:
+        self._authorization = ExecutionAuthorization()
+        if auth_env.lower() in AUTHORIZED_VALUES:
             self._authorization.authorized = True
             self._authorization.authorized_by = os.getenv("AUTHORIZED_BY", "环境变量授权")
             self._authorization.authorized_at = os.getenv("AUTHORIZED_AT", "未知时间")
@@ -74,9 +76,11 @@ class ExecutionAuthManager:
         return self._authorization
 
     def is_authorized(self) -> bool:
+        self._check_env_authorization()
         return self._authorization.authorized
 
     def get_authorization_status(self) -> dict[str, Any]:
+        self._check_env_authorization()
         return {
             "authorized": self._authorization.authorized,
             "authorized_by": self._authorization.authorized_by,
@@ -105,6 +109,7 @@ def get_auth_manager() -> ExecutionAuthManager:
 
 def check_authorization() -> None:
     manager = get_auth_manager()
+    manager._check_env_authorization()
     manager.authorization.require_authorization()
 
 

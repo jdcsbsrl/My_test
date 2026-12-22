@@ -5,12 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from dotenv import load_dotenv
-
-_ENV_NAMES_PLAINTEXT_LOGIN: tuple[str, ...] = (
-    "TEST_USERNAME",
-    "TEST_PASSWORD",
-)
+from modules.auto_test.account_manager import load_local
 
 
 def repo_root() -> Path:
@@ -27,21 +22,17 @@ def load_dotenv_from_repo_root(*, override: bool = False, required: bool = True)
         if required:
             raise FileNotFoundError(
                 f"未找到项目根目录下的 `.env` 文件：{path}\n"
-                "请复制 `.env.example` 为 `.env`，至少填写 TEST_USERNAME 与 TEST_PASSWORD；"
+                "请复制 `.env.example` 为 `.env`，按目标环境填写对应角色的账号密码；"
                 "或在 CI/本机环境中直接导出同名变量。"
             )
         return None
-    load_dotenv(path, override=override)
+    load_local(path, override=override)
     return path
 
 
 def require_plaintext_login_credentials() -> None:
-    """Ensure ``TEST_USERNAME`` / ``TEST_PASSWORD`` are set (after optional ``.env`` load)."""
-    missing = [k for k in _ENV_NAMES_PLAINTEXT_LOGIN if not (os.getenv(k) or "").strip()]
-    if missing:
-        raise RuntimeError(
-            "浏览器登录回归需要账号与明文口令，请配置以下之一：\n"
-            "  1) 项目根目录 `.env` 中的 TEST_USERNAME、TEST_PASSWORD；或\n"
-            "  2) 在运行环境中导出上述变量。\n"
-            "缺失项：\n" + "\n".join(f"  - {name}" for name in missing)
-        )
+    from modules.auto_test.account_manager import resolve
+
+    env = os.getenv("TEST_ENV", "test")
+    if not resolve(env):
+        raise RuntimeError(f"请配置目标角色凭据（{env.upper()}_USERNAME / {env.upper()}_PASSWORD 或对应角色变量）")

@@ -134,3 +134,5 @@ test_export.xlsx
 
 # Local business knowledge exports
 customer_billing_knowledge_*.json
+
+!configs/accounts.yaml

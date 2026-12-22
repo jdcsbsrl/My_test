@@ -8,11 +8,12 @@ class APIClient:
     """Facade over HttpDriver for backward compatibility; exposes session and base_url."""
 
     def __init__(
-        self, base_url: str | None = None, timeout: int | None = None, driver: HttpDriver | None = None
+        self, base_url: str | None = None, timeout: int | None = None, driver: HttpDriver | None = None, *, config=None
     ) -> None:
-        config = get_config()
+        config = config or getattr(driver, "_config", None) or get_config()
         if config is None:
             raise ValueError("Config manager not initialized")
+        self._test_erp_environment_config = config
         resolved_base = base_url or config.api_base_url
         self._driver = driver or HttpDriver(resolved_base, config)
         if timeout is not None:
